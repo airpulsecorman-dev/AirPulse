@@ -321,9 +321,8 @@ void main() {
   });
 
   test(
-    'allocates a pointer-sized result slot and performs a native search',
+    'copies native result IDs and performs a native search',
     () async {
-      expect(sizeOf<Pointer<Void>>(), anyOf(4, 8));
       final engine = FfiLibrarySearchEngine(libraryPath: _rustLibraryPath);
       addTearDown(engine.close);
       await engine.initialize();
@@ -376,6 +375,29 @@ void main() {
         engine.searchIds('searchable'),
         throwsA(isA<StateError>()),
       );
+    },
+    skip: _rustLibraryPath.isEmpty
+        ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'
+        : false,
+  );
+
+  test(
+    'cleans native resources when the initialized worker exits unexpectedly',
+    () async {
+      final engine = FfiLibrarySearchEngine(libraryPath: _rustLibraryPath);
+      await engine.initialize();
+      await engine.updateIndex([_song('one', title: 'Searchable')]);
+      final ownerId = engine.ownerIdForTesting!;
+
+      await engine.terminateWorkerUnexpectedlyForTesting();
+
+      final library = DynamicLibrary.open(_rustLibraryPath);
+      final createForOwner = library
+          .lookupFunction<Uint64 Function(Uint64), int Function(int)>(
+            'airpulse_search_index_create_for_owner',
+          );
+      expect(createForOwner(ownerId), 0);
+      await engine.close();
     },
     skip: _rustLibraryPath.isEmpty
         ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'

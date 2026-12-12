@@ -11,6 +11,10 @@ import 'library_search_service.dart';
 LibrarySearchEngine createNativeLibrarySearchEngine({String? libraryPath}) =>
     FfiLibrarySearchEngine(libraryPath: libraryPath);
 
+typedef _CopyIntoBufferNative = Int32 Function(Pointer<Uint8>, IntPtr);
+typedef _CopyOutBytesNative = Int32 Function(Pointer<Uint8>, IntPtr);
+typedef _ReturnHandleNative = Int32 Function(Uint64);
+
 class FfiLibrarySearchEngine extends LibrarySearchEngine {
   FfiLibrarySearchEngine({this.libraryPath});
 
@@ -42,6 +46,15 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
   @override
   Duration? get lastFfiCallDuration => _lastFfiCallDuration;
 
+  int? get ownerIdForTesting => _ownerId;
+
+  Future<void> terminateWorkerUnexpectedlyForTesting() async {
+    final isolate = _isolate;
+    if (isolate == null) return;
+    isolate.kill(priority: Isolate.immediate);
+    await _isolateExitCompleter!.future;
+  }
+
   @override
   Future<void> initialize() async {
     _ensureOpen();
@@ -70,6 +83,7 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
     );
 
     try {
+      _cleanupBindings = _RustSearchBindings.open(libraryPath);
       _isolate = await Isolate.spawn(
         _librarySearchWorker,
         <String, Object?>{
@@ -193,7 +207,6 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
         message[0] == 'owner' &&
         message[1] is int) {
       _ownerId = message[1] as int;
-      _cleanupBindings = _RustSearchBindings.open(libraryPath);
       return;
     }
     if (message is SendPort) {
@@ -337,7 +350,7 @@ void _librarySearchWorker(Map<String, Object?> configuration) {
   );
   final ownerId = bindings.createOwner();
   replyTo.send(<Object?>['owner', ownerId]);
-  Pointer<Void>? index;
+  int? index;
   commands.listen((message) {
     if (message is! List || message.length != 3) return;
     final id = message[0] as int;
@@ -356,7 +369,7 @@ void _librarySearchWorker(Map<String, Object?> configuration) {
         case 'update':
           final stopwatch = Stopwatch()..start();
           final songs = (payload! as List).cast<Song>();
-          bindings.replaceIndex(index!, _encodeSongs(songs), ownerId);
+          bindings.replaceIndex(index!, _encodeSongs(songs));
           stopwatch.stop();
           indexMicros = stopwatch.elapsedMicroseconds;
           ffiMicros = bindings.lastFfiCallDuration?.inMicroseconds ?? 0;
@@ -364,7 +377,7 @@ void _librarySearchWorker(Map<String, Object?> configuration) {
           break;
         case 'search':
           final stopwatch = Stopwatch()..start();
-          value = bindings.search(index!, payload! as List<int>, ownerId);
+          value = bindings.search(index!, payload! as List<int>);
           stopwatch.stop();
           searchMicros = stopwatch.elapsedMicroseconds;
           ffiMicros = bindings.lastFfiCallDuration?.inMicroseconds ?? 0;
@@ -421,67 +434,75 @@ class _RustSearchBindings {
       .lookupFunction<Uint64 Function(), int Function()>(
         'airpulse_search_owner_create',
       );
-  late final Pointer<Void> Function(int) _createForOwner = _library
-      .lookupFunction<
-        Pointer<Void> Function(Uint64),
-        Pointer<Void> Function(int)
-      >('airpulse_search_index_create_for_owner');
-  late final Pointer<Void> Function(int, int) _allocateBuffer = _library
-      .lookupFunction<
-        Pointer<Void> Function(Uint64, IntPtr),
-        Pointer<Void> Function(int, int)
-      >('airpulse_search_owner_allocate_buffer');
-  late final int Function(int, Pointer<Void>) _releaseBuffer = _library
-      .lookupFunction<
-        Int32 Function(Uint64, Pointer<Void>),
-        int Function(int, Pointer<Void>)
-      >('airpulse_search_owner_release_buffer');
+  late final int Function(int) _createForOwner = _library
+      .lookupFunction<Uint64 Function(Uint64), int Function(int)>(
+        'airpulse_search_index_create_for_owner',
+      );
   late final int Function(int) _destroyOwner = _library
       .lookupFunction<Int32 Function(Uint64), int Function(int)>(
         'airpulse_search_owner_destroy',
       );
-  late final int Function(Pointer<Void>) _destroy = _library
+  late final int Function(int) _destroy = _library
+      .lookupFunction<Int32 Function(Uint64), int Function(int)>(
+        'airpulse_search_index_destroy',
+      );
+  late final int Function(
+    int,
+    int,
+    Pointer<NativeFunction<_CopyIntoBufferNative>>,
+  )
+  _replace = _library
       .lookupFunction<
-        Int32 Function(Pointer<Void>),
-        int Function(Pointer<Void>)
-      >('airpulse_search_index_destroy');
-  late final int Function(Pointer<Void>, Pointer<Uint8>, int) _replace =
-      _library.lookupFunction<
-        Int32 Function(Pointer<Void>, Pointer<Uint8>, IntPtr),
-        int Function(Pointer<Void>, Pointer<Uint8>, int)
+        Int32 Function(
+          Uint64,
+          IntPtr,
+          Pointer<NativeFunction<_CopyIntoBufferNative>>,
+        ),
+        int Function(int, int, Pointer<NativeFunction<_CopyIntoBufferNative>>)
       >('airpulse_search_index_replace');
   late final int Function(
-    Pointer<Void>,
-    Pointer<Uint8>,
     int,
-    Pointer<Pointer<Void>>,
+    int,
+    Pointer<NativeFunction<_CopyIntoBufferNative>>,
+    Pointer<NativeFunction<_ReturnHandleNative>>,
   )
   _search = _library
       .lookupFunction<
         Int32 Function(
-          Pointer<Void>,
-          Pointer<Uint8>,
+          Uint64,
           IntPtr,
-          Pointer<Pointer<Void>>,
+          Pointer<NativeFunction<_CopyIntoBufferNative>>,
+          Pointer<NativeFunction<_ReturnHandleNative>>,
         ),
-        int Function(Pointer<Void>, Pointer<Uint8>, int, Pointer<Pointer<Void>>)
+        int Function(
+          int,
+          int,
+          Pointer<NativeFunction<_CopyIntoBufferNative>>,
+          Pointer<NativeFunction<_ReturnHandleNative>>,
+        )
       >('airpulse_search_index_search');
-  late final int Function(Pointer<Void>) _resultCount = _library
+  late final int Function(int) _resultCount = _library
+      .lookupFunction<IntPtr Function(Uint64), int Function(int)>(
+        'airpulse_search_results_count',
+      );
+  late final int Function(
+    int,
+    int,
+    Pointer<NativeFunction<_CopyOutBytesNative>>,
+  )
+  _resultIdCopy = _library
       .lookupFunction<
-        IntPtr Function(Pointer<Void>),
-        int Function(Pointer<Void>)
-      >('airpulse_search_results_count');
-  late final Pointer<Uint8> Function(Pointer<Void>, int, Pointer<IntPtr>)
-  _resultIdAt = _library
-      .lookupFunction<
-        Pointer<Uint8> Function(Pointer<Void>, IntPtr, Pointer<IntPtr>),
-        Pointer<Uint8> Function(Pointer<Void>, int, Pointer<IntPtr>)
-      >('airpulse_search_results_id_at');
-  late final int Function(Pointer<Void>) _destroyResults = _library
-      .lookupFunction<
-        Int32 Function(Pointer<Void>),
-        int Function(Pointer<Void>)
-      >('airpulse_search_results_destroy');
+        Int32 Function(
+          Uint64,
+          IntPtr,
+          Pointer<NativeFunction<_CopyOutBytesNative>>,
+        ),
+        int Function(int, int, Pointer<NativeFunction<_CopyOutBytesNative>>)
+      >('airpulse_search_results_id_copy');
+  late final int Function(int) _destroyResults = _library
+      .lookupFunction<Int32 Function(Uint64), int Function(int)>(
+        'airpulse_search_results_destroy',
+      );
   factory _RustSearchBindings.open(String? libraryPath) {
     final path = libraryPath ?? _defaultLibraryPath();
     return _RustSearchBindings(
@@ -499,15 +520,15 @@ class _RustSearchBindings {
     return ownerId;
   }
 
-  Pointer<Void> createIndex(int ownerId) {
+  int createIndex(int ownerId) {
     final index = _createForOwner(ownerId);
-    if (index == nullptr) {
+    if (index == 0) {
       throw const LibrarySearchFfiException('Rust could not create the index.');
     }
     return index;
   }
 
-  void destroyIndex(Pointer<Void> index) {
+  void destroyIndex(int index) {
     final status = _destroy(index);
     if (status != 0) _throwStatus('destroy index', status);
   }
@@ -517,118 +538,154 @@ class _RustSearchBindings {
     if (status != 0) _throwStatus('destroy owner resources', status);
   }
 
-  void replaceIndex(Pointer<Void> index, Uint8List data, int ownerId) {
-    final pointer = _allocate(data, ownerId);
+  void replaceIndex(int index, Uint8List data) {
+    Object? callbackError;
+    final copyData = NativeCallable<_CopyIntoBufferNative>.isolateLocal((
+      Pointer<Uint8> destination,
+      int length,
+    ) {
+      try {
+        if (length != data.length || (length > 0 && destination == nullptr)) {
+          throw const LibrarySearchFfiException(
+            'Rust requested an invalid data buffer.',
+          );
+        }
+        if (length > 0) {
+          destination.asTypedList(length).setAll(0, data);
+        }
+        return 0;
+      } catch (error) {
+        callbackError = error;
+        return 1;
+      }
+    }, exceptionalReturn: 1);
     try {
       final stopwatch = Stopwatch()..start();
-      final status = _replace(index, pointer.cast<Uint8>(), data.length);
+      final status = _replace(index, data.length, copyData.nativeFunction);
       stopwatch.stop();
       lastFfiCallDuration = stopwatch.elapsed;
+      if (callbackError != null) {
+        throw LibrarySearchFfiException(
+          'Could not copy index data into Rust: $callbackError',
+        );
+      }
       if (status != 0) _throwStatus('replace index', status);
     } finally {
-      _free(pointer, ownerId);
+      copyData.close();
     }
   }
 
-  List<String> search(Pointer<Void> index, List<int> query, int ownerId) {
+  List<String> search(int index, List<int> query) {
     final queryBytes = Uint8List.fromList(query);
-    final queryPointer = _allocate(queryBytes, ownerId);
-    try {
-      final resultPointerPointer = _allocatePointer(ownerId);
-      Pointer<Void> results = nullptr;
+    Object? callbackError;
+    var results = 0;
+    final ids = <String>[];
+    final copyQuery = NativeCallable<_CopyIntoBufferNative>.isolateLocal((
+      Pointer<Uint8> destination,
+      int length,
+    ) {
       try {
-        final stopwatch = Stopwatch()..start();
-        final status = _search(
-          index,
-          queryPointer.cast<Uint8>(),
-          queryBytes.length,
-          resultPointerPointer,
-        );
-        stopwatch.stop();
-        lastFfiCallDuration = stopwatch.elapsed;
-        if (status != 0) _throwStatus('search', status);
-        results = resultPointerPointer.value;
-        if (results == nullptr) {
+        if (length != queryBytes.length ||
+            (length > 0 && destination == nullptr)) {
           throw const LibrarySearchFfiException(
-            'Rust returned a null result handle.',
+            'Rust requested an invalid query buffer.',
           );
         }
-        final count = _resultCount(results);
-        if (count < 0 || count > 1000000) {
-          throw const LibrarySearchFfiException(
-            'Rust returned an invalid count.',
-          );
+        if (length > 0) {
+          destination.asTypedList(length).setAll(0, queryBytes);
         }
-        final ids = <String>[];
-        for (var position = 0; position < count; position++) {
-          final idLength = _allocateSize(ownerId);
-          try {
-            final idPointer = _resultIdAt(
-              results,
-              position,
-              idLength.cast<IntPtr>(),
-            );
-            final length = idLength.cast<IntPtr>().value;
-            if (idPointer == nullptr ||
-                length < 0 ||
-                length > 16 * 1024 * 1024) {
-              throw const LibrarySearchFfiException(
-                'Rust returned an invalid ID.',
-              );
-            }
-            ids.add(
-              utf8.decode(idPointer.asTypedList(length), allowMalformed: false),
-            );
-          } finally {
-            _free(idLength, ownerId);
-          }
-        }
-        return ids;
-      } finally {
-        try {
-          if (results != nullptr) {
-            final status = _destroyResults(results);
-            if (status != 0) _throwStatus('destroy results', status);
-          }
-        } finally {
-          _free(resultPointerPointer.cast<Void>(), ownerId);
-        }
+        return 0;
+      } catch (error) {
+        callbackError = error;
+        return 1;
       }
+    }, exceptionalReturn: 1);
+    NativeCallable<_ReturnHandleNative>? returnResults;
+    NativeCallable<_CopyOutBytesNative>? copyId;
+    try {
+      returnResults = NativeCallable<_ReturnHandleNative>.isolateLocal((
+        int handle,
+      ) {
+        results = handle;
+        return handle == 0 ? 1 : 0;
+      }, exceptionalReturn: 1);
+      copyId = NativeCallable<_CopyOutBytesNative>.isolateLocal((
+        Pointer<Uint8> source,
+        int length,
+      ) {
+        try {
+          if (length < 0 || length > 16 * 1024 * 1024) {
+            throw const LibrarySearchFfiException(
+              'Rust returned an invalid ID length.',
+            );
+          }
+          ids.add(
+            length == 0
+                ? ''
+                : utf8.decode(
+                    source.asTypedList(length),
+                    allowMalformed: false,
+                  ),
+          );
+          return 0;
+        } catch (error) {
+          callbackError = error;
+          return 1;
+        }
+      }, exceptionalReturn: 1);
+
+      final stopwatch = Stopwatch()..start();
+      final status = _search(
+        index,
+        queryBytes.length,
+        copyQuery.nativeFunction,
+        returnResults.nativeFunction,
+      );
+      stopwatch.stop();
+      lastFfiCallDuration = stopwatch.elapsed;
+      if (callbackError != null) {
+        throw LibrarySearchFfiException(
+          'Could not transfer search data: $callbackError',
+        );
+      }
+      if (status != 0) _throwStatus('search', status);
+      if (results == 0) {
+        throw const LibrarySearchFfiException(
+          'Rust returned an invalid result handle.',
+        );
+      }
+      final count = _resultCount(results);
+      if (count < 0 || count > 1000000) {
+        throw const LibrarySearchFfiException(
+          'Rust returned an invalid result count.',
+        );
+      }
+      for (var position = 0; position < count; position++) {
+        final copyStatus = _resultIdCopy(
+          results,
+          position,
+          copyId.nativeFunction,
+        );
+        if (callbackError != null) {
+          throw LibrarySearchFfiException(
+            'Could not decode a result ID: $callbackError',
+          );
+        }
+        if (copyStatus != 0) _throwStatus('copy result ID', copyStatus);
+      }
+      return ids;
     } finally {
-      _free(queryPointer, ownerId);
+      try {
+        if (results != 0) {
+          final status = _destroyResults(results);
+          if (status != 0) _throwStatus('destroy results', status);
+        }
+      } finally {
+        copyId?.close();
+        returnResults?.close();
+        copyQuery.close();
+      }
     }
-  }
-
-  Pointer<Void> _allocate(Uint8List bytes, int ownerId) {
-    final pointer = _allocateBuffer(ownerId, bytes.isEmpty ? 1 : bytes.length);
-    if (pointer == nullptr) {
-      throw const LibrarySearchFfiException('Native memory allocation failed.');
-    }
-    if (bytes.isNotEmpty) {
-      pointer.cast<Uint8>().asTypedList(bytes.length).setAll(0, bytes);
-    }
-    return pointer;
-  }
-
-  Pointer<Pointer<Void>> _allocatePointer(int ownerId) {
-    final pointer = _allocateBuffer(ownerId, sizeOf<Pointer<Void>>());
-    if (pointer == nullptr) {
-      throw const LibrarySearchFfiException('Native memory allocation failed.');
-    }
-    return pointer.cast<Pointer<Void>>();
-  }
-
-  Pointer<Void> _allocateSize(int ownerId) {
-    final pointer = _allocateBuffer(ownerId, sizeOf<IntPtr>());
-    if (pointer == nullptr) {
-      throw const LibrarySearchFfiException('Native memory allocation failed.');
-    }
-    return pointer;
-  }
-
-  void _free(Pointer<Void> pointer, int ownerId) {
-    final status = _releaseBuffer(ownerId, pointer);
-    if (status != 0) _throwStatus('release temporary buffer', status);
   }
 
   Never _throwStatus(String operation, int status) {
@@ -637,6 +694,7 @@ class _RustSearchBindings {
       2 => 'invalid UTF-8',
       3 => 'malformed input',
       4 => 'Rust panic was contained',
+      5 => 'Dart callback failed',
       _ => 'unknown status $status',
     };
     throw LibrarySearchFfiException('Rust $operation failed: $description.');

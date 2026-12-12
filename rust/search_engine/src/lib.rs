@@ -1,39 +1,134 @@
-use std::collections::HashMap;
-use std::ffi::c_void;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::slice;
 use std::str;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-
-unsafe extern "C" {
-    fn calloc(count: usize, size: usize) -> *mut c_void;
-    fn free(pointer: *mut c_void);
-}
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = 1;
 const INVALID_UTF8: i32 = 2;
 const MALFORMED_INPUT: i32 = 3;
 const PANIC: i32 = 4;
+const CALLBACK_FAILED: i32 = 5;
 const MAX_INDEX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_QUERY_BYTES: usize = 1024 * 1024;
 const MAX_RECORDS: usize = 1_000_000;
 
 static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
-static RESOURCES: OnceLock<Mutex<HashMap<usize, RegisteredResource>>> = OnceLock::new();
+static NEXT_RESOURCE_ID: AtomicU64 = AtomicU64::new(1);
+static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResourceKind {
     Index,
     Results,
-    Buffer,
 }
 
-#[derive(Clone, Copy)]
+struct Registry {
+    owners: HashMap<u64, Arc<Owner>>,
+    resources: HashMap<u64, Arc<RegisteredResource>>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            owners: HashMap::new(),
+            resources: HashMap::new(),
+        }
+    }
+}
+
+struct Owner {
+    lifecycle: Mutex<OwnerLifecycle>,
+    idle: Condvar,
+    resources: Mutex<HashSet<u64>>,
+}
+
+struct OwnerLifecycle {
+    accepting: bool,
+    in_flight: usize,
+}
+
+struct OwnerOperation {
+    owner: Arc<Owner>,
+}
+
+impl Owner {
+    fn new() -> Self {
+        Self {
+            lifecycle: Mutex::new(OwnerLifecycle {
+                accepting: true,
+                in_flight: 0,
+            }),
+            idle: Condvar::new(),
+            resources: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn enter(self: &Arc<Self>) -> Option<OwnerOperation> {
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !lifecycle.accepting {
+            return None;
+        }
+        lifecycle.in_flight += 1;
+        Some(OwnerOperation {
+            owner: Arc::clone(self),
+        })
+    }
+
+    fn stop_accepting(&self) {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accepting = false;
+    }
+
+    fn wait_until_idle(&self) {
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while lifecycle.in_flight != 0 {
+            lifecycle = self
+                .idle
+                .wait(lifecycle)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+impl Drop for OwnerOperation {
+    fn drop(&mut self) {
+        let mut lifecycle = self
+            .owner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lifecycle.in_flight -= 1;
+        if lifecycle.in_flight == 0 {
+            self.owner.idle.notify_all();
+        }
+    }
+}
+
 struct RegisteredResource {
     owner_id: u64,
     kind: ResourceKind,
+    owner: Option<Arc<Owner>>,
+    value: ResourceValue,
+}
+
+enum ResourceValue {
+    Index(RwLock<SearchIndex>),
+    Results(SearchResults),
+}
+
+struct ResourceLease {
+    resource: Arc<RegisteredResource>,
+    _operation: Option<OwnerOperation>,
 }
 
 #[derive(Default)]
@@ -52,53 +147,137 @@ struct SearchResults {
     ids: Vec<String>,
 }
 
+type CopyIntoBuffer = unsafe extern "C" fn(*mut u8, usize) -> i32;
+type CopyOutBytes = unsafe extern "C" fn(*const u8, usize) -> i32;
+type ReturnHandle = unsafe extern "C" fn(u64) -> i32;
+
 fn guarded<T>(fallback: T, operation: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(operation)).unwrap_or(fallback)
 }
 
-fn resources() -> &'static Mutex<HashMap<usize, RegisteredResource>> {
-    RESOURCES.get_or_init(|| Mutex::new(HashMap::new()))
+fn registry() -> &'static Mutex<Registry> {
+    REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
 }
 
-fn register_resource(owner_id: u64, address: usize, kind: ResourceKind) {
-    resources()
+fn next_id(counter: &AtomicU64) -> Option<u64> {
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .ok()
+}
+
+fn create_resource(
+    owner: Option<Arc<Owner>>,
+    owner_id: u64,
+    kind: ResourceKind,
+    value: ResourceValue,
+) -> Option<u64> {
+    let handle = next_id(&NEXT_RESOURCE_ID)?;
+    let resource = Arc::new(RegisteredResource {
+        owner_id,
+        kind,
+        owner: owner.clone(),
+        value,
+    });
+
+    if let Some(owner) = owner {
+        owner
+            .resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(handle);
+    }
+    registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(address, RegisteredResource { owner_id, kind });
+        .resources
+        .insert(handle, resource);
+    Some(handle)
 }
 
-fn registered_owner(address: usize, kind: ResourceKind) -> Option<u64> {
-    resources()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&address)
-        .filter(|resource| resource.kind == kind)
-        .map(|resource| resource.owner_id)
-}
-
-fn unregister_resource(address: usize, kind: ResourceKind) -> Option<u64> {
-    let mut resources = resources()
+fn acquire_resource(handle: u64, kind: ResourceKind) -> Option<ResourceLease> {
+    let registry = registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if resources
-        .get(&address)
-        .is_some_and(|resource| resource.kind == kind)
-    {
-        resources.remove(&address).map(|resource| resource.owner_id)
-    } else {
-        None
+    let resource = registry.resources.get(&handle)?.clone();
+    if resource.kind != kind {
+        return None;
     }
+    let operation = match &resource.owner {
+        Some(owner) => Some(owner.enter()?),
+        None => None,
+    };
+    Some(ResourceLease {
+        resource,
+        _operation: operation,
+    })
 }
 
-fn checked_slice<'a>(data: *const u8, len: usize, max_len: usize) -> Result<&'a [u8], i32> {
-    if len > max_len || (len > 0 && data.is_null()) {
+fn unregister_resource(handle: u64, kind: ResourceKind) -> Result<Arc<RegisteredResource>, i32> {
+    let lease = acquire_resource(handle, kind).ok_or(INVALID_ARGUMENT)?;
+    let resource = {
+        let mut registry = registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(current) = registry.resources.get(&handle) else {
+            return Err(INVALID_ARGUMENT);
+        };
+        if !Arc::ptr_eq(current, &lease.resource) {
+            return Err(INVALID_ARGUMENT);
+        }
+        registry.resources.remove(&handle).ok_or(INVALID_ARGUMENT)?
+    };
+
+    if let Some(owner) = &resource.owner {
+        owner
+            .resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&handle);
+    }
+    drop(lease);
+    Ok(resource)
+}
+
+fn create_index_for_owner(owner_id: u64) -> u64 {
+    let owner = {
+        let registry = registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.owners.get(&owner_id).cloned()
+    };
+    let Some(owner) = owner else {
+        return 0;
+    };
+    let Some(_operation) = owner.enter() else {
+        return 0;
+    };
+    create_resource(
+        Some(owner),
+        owner_id,
+        ResourceKind::Index,
+        ResourceValue::Index(RwLock::new(SearchIndex::default())),
+    )
+    .unwrap_or(0)
+}
+
+fn copy_input(len: usize, callback: Option<CopyIntoBuffer>) -> Result<Vec<u8>, i32> {
+    let Some(callback) = callback else {
+        return Err(INVALID_ARGUMENT);
+    };
+    let mut bytes = vec![0; len];
+    if unsafe { callback(bytes.as_mut_ptr(), len) } != OK {
+        return Err(CALLBACK_FAILED);
+    }
+    Ok(bytes)
+}
+
+fn checked_slice(data: &[u8], len: usize, max_len: usize) -> Result<&[u8], i32> {
+    if len > max_len || len != data.len() {
         return Err(INVALID_ARGUMENT);
     }
-    if len == 0 {
-        return Ok(&[]);
-    }
-    // The caller must provide a readable buffer for the full length.
-    Ok(unsafe { slice::from_raw_parts(data, len) })
+    Ok(data)
 }
 
 fn take_u32(bytes: &[u8], offset: &mut usize) -> Result<usize, i32> {
@@ -140,123 +319,104 @@ fn parse_records(bytes: &[u8]) -> Result<Vec<SearchRecord>, i32> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn airpulse_search_index_create() -> *mut c_void {
-    guarded(std::ptr::null_mut(), || {
-        Box::into_raw(Box::<SearchIndex>::default()).cast()
+pub extern "C" fn airpulse_search_index_create() -> u64 {
+    guarded(0, || {
+        create_resource(
+            None,
+            0,
+            ResourceKind::Index,
+            ResourceValue::Index(RwLock::new(SearchIndex::default())),
+        )
+        .unwrap_or(0)
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn airpulse_search_owner_create() -> u64 {
-    NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn airpulse_search_index_create_for_owner(owner_id: u64) -> *mut c_void {
-    guarded(std::ptr::null_mut(), || {
-        if owner_id == 0 {
-            return std::ptr::null_mut();
-        }
-        let mut index = Box::<SearchIndex>::default();
-        let address = (&mut *index as *mut SearchIndex) as usize;
-        register_resource(owner_id, address, ResourceKind::Index);
-        Box::into_raw(index).cast()
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn airpulse_search_owner_allocate_buffer(owner_id: u64, size: usize) -> *mut c_void {
-    guarded(std::ptr::null_mut(), || {
-        if owner_id == 0 || size == 0 {
-            return std::ptr::null_mut();
-        }
-        let buffer = unsafe { calloc(1, size) };
-        if buffer.is_null() {
-            return std::ptr::null_mut();
-        }
-        register_resource(owner_id, buffer as usize, ResourceKind::Buffer);
-        buffer
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn airpulse_search_owner_release_buffer(owner_id: u64, buffer: *mut c_void) -> i32 {
-    guarded(PANIC, || {
-        if buffer.is_null() {
-            return INVALID_ARGUMENT;
-        }
-        let address = buffer as usize;
-        let mut resources = resources()
+    guarded(0, || {
+        let Some(owner_id) = next_id(&NEXT_OWNER_ID) else {
+            return 0;
+        };
+        registry()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let is_owned_buffer = resources.get(&address).is_some_and(|resource| {
-            resource.owner_id == owner_id && resource.kind == ResourceKind::Buffer
-        });
-        if !is_owned_buffer {
-            return INVALID_ARGUMENT;
-        }
-        resources.remove(&address);
-        drop(resources);
-        unsafe { free(buffer) };
-        OK
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .owners
+            .insert(owner_id, Arc::new(Owner::new()));
+        owner_id
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_search_index_create_for_owner(owner_id: u64) -> u64 {
+    guarded(0, || create_index_for_owner(owner_id))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn airpulse_search_owner_destroy(owner_id: u64) -> i32 {
     guarded(PANIC, || {
-        let owned_resources = {
-            let mut resources = resources()
+        let owner = {
+            let mut registry = registry()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let addresses: Vec<_> = resources
-                .iter()
-                .filter_map(|(address, resource)| {
-                    (resource.owner_id == owner_id).then_some((*address, resource.kind))
-                })
-                .collect();
-            for (address, _) in &addresses {
-                resources.remove(address);
-            }
-            addresses
+            let Some(owner) = registry.owners.get(&owner_id).cloned() else {
+                return INVALID_ARGUMENT;
+            };
+            owner.stop_accepting();
+            registry.owners.remove(&owner_id);
+            owner
         };
-        for (address, kind) in owned_resources {
-            unsafe {
-                match kind {
-                    ResourceKind::Index => drop(Box::from_raw(address as *mut SearchIndex)),
-                    ResourceKind::Results => drop(Box::from_raw(address as *mut SearchResults)),
-                    ResourceKind::Buffer => free(address as *mut c_void),
-                }
-            }
-        }
+        owner.wait_until_idle();
+        let handles = owner
+            .resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain()
+            .collect::<Vec<_>>();
+        let resources = {
+            let mut registry = registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            handles
+                .into_iter()
+                .filter_map(|handle| registry.resources.remove(&handle))
+                .collect::<Vec<_>>()
+        };
+        drop(resources);
         OK
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn airpulse_search_index_destroy(index: *mut c_void) -> i32 {
+pub extern "C" fn airpulse_search_index_destroy(index: u64) -> i32 {
     guarded(PANIC, || {
-        if index.is_null() {
-            return INVALID_ARGUMENT;
+        match unregister_resource(index, ResourceKind::Index) {
+            Ok(resource) => {
+                drop(resource);
+                OK
+            }
+            Err(error) => error,
         }
-        unregister_resource(index as usize, ResourceKind::Index);
-        // The caller must destroy a live handle exactly once.
-        unsafe { drop(Box::from_raw(index.cast::<SearchIndex>())) };
-        OK
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn airpulse_search_index_replace(
-    index: *mut c_void,
-    data: *const u8,
+    index: u64,
     data_len: usize,
+    copy_data: Option<CopyIntoBuffer>,
 ) -> i32 {
     guarded(PANIC, || {
-        if index.is_null() {
+        let Some(lease) = acquire_resource(index, ResourceKind::Index) else {
+            return INVALID_ARGUMENT;
+        };
+        if data_len > MAX_INDEX_BYTES {
             return INVALID_ARGUMENT;
         }
-        let bytes = match checked_slice(data, data_len, MAX_INDEX_BYTES) {
+        let bytes = match copy_input(data_len, copy_data) {
+            Ok(bytes) => bytes,
+            Err(error) => return error,
+        };
+        let bytes = match checked_slice(&bytes, data_len, MAX_INDEX_BYTES) {
             Ok(bytes) => bytes,
             Err(error) => return error,
         };
@@ -264,24 +424,36 @@ pub extern "C" fn airpulse_search_index_replace(
             Ok(records) => records,
             Err(error) => return error,
         };
-        unsafe { &mut *index.cast::<SearchIndex>() }.records = records;
+        let ResourceValue::Index(index) = &lease.resource.value else {
+            return INVALID_ARGUMENT;
+        };
+        index
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .records = records;
         OK
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn airpulse_search_index_search(
-    index: *mut c_void,
-    query: *const u8,
+    index: u64,
     query_len: usize,
-    out_results: *mut *mut c_void,
+    copy_query: Option<CopyIntoBuffer>,
+    return_results: Option<ReturnHandle>,
 ) -> i32 {
     guarded(PANIC, || {
-        if index.is_null() || out_results.is_null() {
+        let Some(lease) = acquire_resource(index, ResourceKind::Index) else {
+            return INVALID_ARGUMENT;
+        };
+        if query_len > MAX_QUERY_BYTES {
             return INVALID_ARGUMENT;
         }
-        unsafe { *out_results = std::ptr::null_mut() };
-        let query_bytes = match checked_slice(query, query_len, MAX_QUERY_BYTES) {
+        let query_bytes = match copy_input(query_len, copy_query) {
+            Ok(bytes) => bytes,
+            Err(error) => return error,
+        };
+        let query_bytes = match checked_slice(&query_bytes, query_len, MAX_QUERY_BYTES) {
             Ok(bytes) => bytes,
             Err(error) => return error,
         };
@@ -289,9 +461,12 @@ pub extern "C" fn airpulse_search_index_search(
             Ok(query) => query.to_lowercase(),
             Err(_) => return INVALID_UTF8,
         };
-        let owner_id = registered_owner(index as usize, ResourceKind::Index);
-        let index = unsafe { &*index.cast::<SearchIndex>() };
+        let ResourceValue::Index(index) = &lease.resource.value else {
+            return INVALID_ARGUMENT;
+        };
         let ids = index
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .records
             .iter()
             .filter(|record| {
@@ -302,67 +477,109 @@ pub extern "C" fn airpulse_search_index_search(
             })
             .map(|record| record.id.clone())
             .collect();
-        let mut results = Box::new(SearchResults { ids });
-        if let Some(owner_id) = owner_id {
-            let address = (&mut *results as *mut SearchResults) as usize;
-            register_resource(owner_id, address, ResourceKind::Results);
-        }
-        unsafe { *out_results = Box::into_raw(results).cast() };
-        OK
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn airpulse_search_results_count(results: *const c_void) -> usize {
-    guarded(0, || {
-        if results.is_null() {
-            return 0;
-        }
-        unsafe { &*results.cast::<SearchResults>() }.ids.len()
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn airpulse_search_results_id_at(
-    results: *const c_void,
-    position: usize,
-    out_len: *mut usize,
-) -> *const u8 {
-    guarded(std::ptr::null(), || {
-        if out_len.is_null() {
-            return std::ptr::null();
-        }
-        unsafe { *out_len = 0 };
-        if results.is_null() {
-            return std::ptr::null();
-        }
-        let Some(id) = (unsafe { &*results.cast::<SearchResults>() })
-            .ids
-            .get(position)
-        else {
-            return std::ptr::null();
-        };
-        unsafe { *out_len = id.len() };
-        id.as_ptr()
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn airpulse_search_results_destroy(results: *mut c_void) -> i32 {
-    guarded(PANIC, || {
-        if results.is_null() {
+        let Some(return_results) = return_results else {
             return INVALID_ARGUMENT;
+        };
+        let Some(handle) = next_id(&NEXT_RESOURCE_ID) else {
+            return PANIC;
+        };
+        if unsafe { return_results(handle) } != OK {
+            return CALLBACK_FAILED;
         }
-        unregister_resource(results as usize, ResourceKind::Results);
-        // Result pointers belong to this library and must be destroyed once.
-        unsafe { drop(Box::from_raw(results.cast::<SearchResults>())) };
+        let owner = lease.resource.owner.clone();
+        let owner_id = lease.resource.owner_id;
+        let resource = Arc::new(RegisteredResource {
+            owner_id,
+            kind: ResourceKind::Results,
+            owner: owner.clone(),
+            value: ResourceValue::Results(SearchResults { ids }),
+        });
+        if let Some(owner) = owner {
+            owner
+                .resources
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(handle);
+        }
+        registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .resources
+            .insert(handle, resource);
         OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_search_results_count(results: u64) -> usize {
+    guarded(0, || {
+        let Some(lease) = acquire_resource(results, ResourceKind::Results) else {
+            return 0;
+        };
+        let ResourceValue::Results(results) = &lease.resource.value else {
+            return 0;
+        };
+        results.ids.len()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_search_results_id_copy(
+    results: u64,
+    position: usize,
+    copy_id: Option<CopyOutBytes>,
+) -> i32 {
+    guarded(PANIC, || {
+        let Some(lease) = acquire_resource(results, ResourceKind::Results) else {
+            return INVALID_ARGUMENT;
+        };
+        let ResourceValue::Results(results) = &lease.resource.value else {
+            return INVALID_ARGUMENT;
+        };
+        let Some(id) = results.ids.get(position) else {
+            return INVALID_ARGUMENT;
+        };
+        let Some(copy_id) = copy_id else {
+            return INVALID_ARGUMENT;
+        };
+        let pointer = if id.is_empty() {
+            std::ptr::null()
+        } else {
+            id.as_ptr()
+        };
+        if unsafe { copy_id(pointer, id.len()) } != OK {
+            return CALLBACK_FAILED;
+        }
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_search_results_destroy(results: u64) -> i32 {
+    guarded(PANIC, || {
+        match unregister_resource(results, ResourceKind::Results) {
+            Ok(resource) => {
+                drop(resource);
+                OK
+            }
+            Err(error) => error,
+        }
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::sync::{Barrier, mpsc};
+    use std::thread;
+
+    thread_local! {
+        static TEST_INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static TEST_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static TEST_HANDLE: Cell<u64> = const { Cell::new(0) };
+        static TEST_BLOCK: RefCell<Option<(Arc<Barrier>, Arc<Barrier>)>> = const { RefCell::new(None) };
+    }
 
     fn encode(records: &[(&str, &str, &str, &str)]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -376,30 +593,111 @@ mod tests {
         bytes
     }
 
-    fn search(records: &[(&str, &str, &str, &str)], query: &str) -> Vec<String> {
-        let index = SearchIndex {
-            records: records
-                .iter()
-                .map(|(id, title, artist, album)| SearchRecord {
-                    id: (*id).to_owned(),
-                    title: title.to_lowercase(),
-                    artist: artist.to_lowercase(),
-                    album: album.to_lowercase(),
-                })
-                .collect(),
-        };
-        let query = query.to_lowercase();
+    unsafe extern "C" fn copy_test_input(destination: *mut u8, len: usize) -> i32 {
+        TEST_BLOCK.with(|block| {
+            if let Some((entered, release)) = block.borrow_mut().take() {
+                entered.wait();
+                release.wait();
+            }
+        });
+        TEST_INPUT.with(|input| {
+            let input = input.borrow();
+            if input.len() != len {
+                return CALLBACK_FAILED;
+            }
+            if len > 0 {
+                unsafe { std::ptr::copy_nonoverlapping(input.as_ptr(), destination, len) };
+            }
+            OK
+        })
+    }
+
+    unsafe extern "C" fn copy_test_output(source: *const u8, len: usize) -> i32 {
+        TEST_OUTPUT.with(|output| {
+            let mut output = output.borrow_mut();
+            output.clear();
+            if len > 0 {
+                output.extend_from_slice(unsafe { std::slice::from_raw_parts(source, len) });
+            }
+        });
+        OK
+    }
+
+    unsafe extern "C" fn store_test_handle(handle: u64) -> i32 {
+        TEST_HANDLE.with(|stored| stored.set(handle));
+        OK
+    }
+
+    fn set_input(input: Vec<u8>) {
+        TEST_INPUT.with(|value| *value.borrow_mut() = input);
+    }
+
+    fn set_callback_block(entered: Arc<Barrier>, release: Arc<Barrier>) {
+        TEST_BLOCK.with(|block| *block.borrow_mut() = Some((entered, release)));
+    }
+
+    fn get_owner(owner_id: u64) -> Arc<Owner> {
+        registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .owners
+            .get(&owner_id)
+            .unwrap()
+            .clone()
+    }
+
+    fn wait_until_owner_stops_accepting(owner: &Owner) {
+        while owner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accepting
+        {
+            thread::yield_now();
+        }
+    }
+
+    fn create_populated_index(owner_id: u64) -> u64 {
+        let index = airpulse_search_index_create_for_owner(owner_id);
+        assert_ne!(index, 0);
+        set_input(encode(&[("song-1", "Blue Sky", "North", "Morning")]));
+        assert_eq!(
+            airpulse_search_index_replace(
+                index,
+                TEST_INPUT.with(|bytes| bytes.borrow().len()),
+                Some(copy_test_input)
+            ),
+            OK
+        );
         index
-            .records
-            .iter()
-            .filter(|record| {
-                query.is_empty()
-                    || record.title.contains(&query)
-                    || record.artist.contains(&query)
-                    || record.album.contains(&query)
-            })
-            .map(|record| record.id.clone())
-            .collect()
+    }
+
+    fn search(index: u64, query: &[u8]) -> Result<(u64, Vec<String>), i32> {
+        set_input(query.to_vec());
+        TEST_HANDLE.with(|handle| handle.set(0));
+        let status = airpulse_search_index_search(
+            index,
+            query.len(),
+            Some(copy_test_input),
+            Some(store_test_handle),
+        );
+        if status != OK {
+            return Err(status);
+        }
+        let results = TEST_HANDLE.with(Cell::get);
+        let count = airpulse_search_results_count(results);
+        let mut ids = Vec::with_capacity(count);
+        for position in 0..count {
+            let status = airpulse_search_results_id_copy(results, position, Some(copy_test_output));
+            if status != OK {
+                return Err(status);
+            }
+            let id = TEST_OUTPUT.with(|bytes| {
+                String::from_utf8(bytes.borrow().clone()).expect("Rust IDs are valid UTF-8")
+            });
+            ids.push(id);
+        }
+        Ok((results, ids))
     }
 
     #[test]
@@ -409,9 +707,21 @@ mod tests {
             ("2", "Quiet", "Blue North", "Night"),
             ("3", "Other", "South", "Blue Sky"),
         ];
-        assert_eq!(search(&records, "sky"), ["1", "3"]);
-        assert_eq!(search(&records, "north"), ["1", "2"]);
-        assert_eq!(search(&records, "morning"), ["1"]);
+        let owner = airpulse_search_owner_create();
+        let index = airpulse_search_index_create_for_owner(owner);
+        set_input(encode(&records));
+        assert_eq!(
+            airpulse_search_index_replace(
+                index,
+                TEST_INPUT.with(|bytes| bytes.borrow().len()),
+                Some(copy_test_input)
+            ),
+            OK
+        );
+        assert_eq!(search(index, b"sky").unwrap().1, ["1", "3"]);
+        assert_eq!(search(index, b"north").unwrap().1, ["1", "2"]);
+        assert_eq!(search(index, b"morning").unwrap().1, ["1"]);
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
     }
 
     #[test]
@@ -420,17 +730,41 @@ mod tests {
             ("1", "One", "Artist", "Album"),
             ("2", "Two", "Artist", "Album"),
         ];
-        assert!(search(&records, "missing").is_empty());
-        assert_eq!(search(&records, ""), ["1", "2"]);
+        let owner = airpulse_search_owner_create();
+        let index = airpulse_search_index_create_for_owner(owner);
+        set_input(encode(&records));
+        assert_eq!(
+            airpulse_search_index_replace(
+                index,
+                TEST_INPUT.with(|bytes| bytes.borrow().len()),
+                Some(copy_test_input)
+            ),
+            OK
+        );
+        assert!(search(index, b"missing").unwrap().1.is_empty());
+        assert_eq!(search(index, b"").unwrap().1, ["1", "2"]);
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
     }
 
     #[test]
     fn matching_is_case_insensitive_without_accent_folding() {
         let records = [("1", "CAFÉ", "ÄRTIST", "東京")];
-        assert_eq!(search(&records, "café"), ["1"]);
-        assert_eq!(search(&records, "ärtist"), ["1"]);
-        assert_eq!(search(&records, "cafe"), Vec::<String>::new());
-        assert_eq!(search(&records, "東京"), ["1"]);
+        let owner = airpulse_search_owner_create();
+        let index = airpulse_search_index_create_for_owner(owner);
+        set_input(encode(&records));
+        assert_eq!(
+            airpulse_search_index_replace(
+                index,
+                TEST_INPUT.with(|bytes| bytes.borrow().len()),
+                Some(copy_test_input)
+            ),
+            OK
+        );
+        assert_eq!(search(index, "café".as_bytes()).unwrap().1, ["1"]);
+        assert_eq!(search(index, "ärtist".as_bytes()).unwrap().1, ["1"]);
+        assert_eq!(search(index, b"cafe").unwrap().1, Vec::<String>::new());
+        assert_eq!(search(index, "東京".as_bytes()).unwrap().1, ["1"]);
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
     }
 
     #[test]
@@ -440,142 +774,294 @@ mod tests {
             ("first", "Echo", "A", "B"),
             ("later", "Echo", "A", "B"),
         ];
-        assert_eq!(search(&records, "echo"), ["later", "first", "later"]);
+        let owner = airpulse_search_owner_create();
+        let index = airpulse_search_index_create_for_owner(owner);
+        set_input(encode(&records));
+        assert_eq!(
+            airpulse_search_index_replace(
+                index,
+                TEST_INPUT.with(|bytes| bytes.borrow().len()),
+                Some(copy_test_input)
+            ),
+            OK
+        );
+        assert_eq!(
+            search(index, b"echo").unwrap().1,
+            ["later", "first", "later"]
+        );
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
     }
 
     #[test]
     fn index_lifecycle_and_ffi_inputs_are_checked() {
-        assert_eq!(
-            airpulse_search_index_destroy(std::ptr::null_mut()),
-            INVALID_ARGUMENT
-        );
-        assert_eq!(
-            airpulse_search_index_replace(std::ptr::null_mut(), std::ptr::null(), 0),
-            INVALID_ARGUMENT
-        );
-        assert_eq!(
-            airpulse_search_index_search(
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                0,
-                std::ptr::null_mut()
-            ),
-            INVALID_ARGUMENT
-        );
-
+        assert_eq!(airpulse_search_index_destroy(0), INVALID_ARGUMENT);
         let index = airpulse_search_index_create();
-        assert!(!index.is_null());
-        let malformed = [1, 0, 0, 0, 9, 0, 0, 0, b'x'];
+        assert_ne!(index, 0);
+        set_input(vec![1, 0, 0, 0, 9, 0, 0, 0, b'x']);
         assert_eq!(
-            airpulse_search_index_replace(index, malformed.as_ptr(), malformed.len()),
+            airpulse_search_index_replace(index, 9, Some(copy_test_input)),
             MALFORMED_INPUT
         );
-        let invalid_utf8 = [1, 0, 0, 0, 1, 0, 0, 0, 0xff];
+        set_input(vec![1, 0, 0, 0, 1, 0, 0, 0, 0xff]);
         assert_eq!(
-            airpulse_search_index_replace(index, invalid_utf8.as_ptr(), invalid_utf8.len()),
+            airpulse_search_index_replace(index, 9, Some(copy_test_input)),
             INVALID_UTF8
         );
+        set_input(vec![0xff]);
         assert_eq!(
-            airpulse_search_index_replace(index, std::ptr::null(), 1),
-            INVALID_ARGUMENT
-        );
-        let invalid_query = [0xff];
-        let mut results = std::ptr::null_mut();
-        assert_eq!(
-            airpulse_search_index_search(
-                index,
-                invalid_query.as_ptr(),
-                invalid_query.len(),
-                &mut results
-            ),
+            airpulse_search_index_search(index, 1, Some(copy_test_input), Some(store_test_handle),),
             INVALID_UTF8
         );
-        assert!(results.is_null());
         assert_eq!(airpulse_search_index_destroy(index), OK);
+        assert_eq!(airpulse_search_index_destroy(index), INVALID_ARGUMENT);
     }
 
     #[test]
-    fn ffi_results_are_owned_and_released_explicitly() {
-        let index = airpulse_search_index_create();
-        let records = encode(&[("song-1", "Café", "Artist", "Album")]);
-        assert_eq!(
-            airpulse_search_index_replace(index, records.as_ptr(), records.len()),
-            OK
-        );
-        let query = "café".as_bytes();
-        let mut results = std::ptr::null_mut();
-        assert_eq!(
-            airpulse_search_index_search(index, query.as_ptr(), query.len(), &mut results),
-            OK
-        );
-        assert_eq!(airpulse_search_results_count(results), 1);
-        let mut id_len = 0;
-        let id = airpulse_search_results_id_at(results, 0, &mut id_len);
-        assert_eq!(
-            unsafe { str::from_utf8(slice::from_raw_parts(id, id_len)).unwrap() },
-            "song-1"
-        );
+    fn destroying_results_then_owner_is_safe() {
+        let owner = airpulse_search_owner_create();
+        let index = create_populated_index(owner);
+        let (results, ids) = search(index, b"blue").unwrap();
+        assert_eq!(ids, ["song-1"]);
         assert_eq!(airpulse_search_results_destroy(results), OK);
-        assert_eq!(airpulse_search_index_destroy(index), OK);
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
+        assert_eq!(airpulse_search_results_destroy(results), INVALID_ARGUMENT);
     }
 
     #[test]
-    fn owner_cleanup_releases_registered_indexes_results_and_buffers() {
+    fn destroying_index_then_owner_is_safe() {
+        let owner = airpulse_search_owner_create();
+        let index = create_populated_index(owner);
+        assert_eq!(airpulse_search_index_destroy(index), OK);
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
+    }
+
+    #[test]
+    fn owner_destroy_is_idempotent_only_for_the_same_owner() {
+        let first = airpulse_search_owner_create();
+        let second = airpulse_search_owner_create();
+        let second_index = create_populated_index(second);
+        assert_eq!(airpulse_search_owner_destroy(first), OK);
+        assert_eq!(airpulse_search_owner_destroy(first), INVALID_ARGUMENT);
+        assert_eq!(airpulse_search_index_create_for_owner(first), 0);
+        assert_eq!(airpulse_search_index_destroy(second_index), OK);
+        assert_eq!(airpulse_search_owner_destroy(second), OK);
+    }
+
+    #[test]
+    fn destroying_index_after_owner_is_rejected() {
+        let owner = airpulse_search_owner_create();
+        let index = create_populated_index(owner);
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
+        assert_eq!(airpulse_search_index_destroy(index), INVALID_ARGUMENT);
+        assert_eq!(airpulse_search_index_create_for_owner(owner), 0);
+    }
+
+    #[test]
+    fn destroying_results_twice_is_rejected() {
+        let owner = airpulse_search_owner_create();
+        let index = create_populated_index(owner);
+        let (results, _) = search(index, b"blue").unwrap();
+        assert_eq!(airpulse_search_results_destroy(results), OK);
+        assert_eq!(airpulse_search_results_destroy(results), INVALID_ARGUMENT);
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
+    }
+
+    #[test]
+    fn concurrent_destruction_only_removes_each_handle_once() {
+        let index = airpulse_search_index_create();
+        let start = Arc::new(Barrier::new(3));
+        let threads = (0..2)
+            .map(|_| {
+                let start = Arc::clone(&start);
+                thread::spawn(move || {
+                    start.wait();
+                    airpulse_search_index_destroy(index)
+                })
+            })
+            .collect::<Vec<_>>();
+        start.wait();
+        let statuses = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(statuses.iter().filter(|status| **status == OK).count(), 1);
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|status| **status == INVALID_ARGUMENT)
+                .count(),
+            1
+        );
+
+        let owner = airpulse_search_owner_create();
+        let index = create_populated_index(owner);
+        let (results, _) = search(index, b"blue").unwrap();
+        let start = Arc::new(Barrier::new(3));
+        let threads = (0..2)
+            .map(|_| {
+                let start = Arc::clone(&start);
+                thread::spawn(move || {
+                    start.wait();
+                    airpulse_search_results_destroy(results)
+                })
+            })
+            .collect::<Vec<_>>();
+        start.wait();
+        let statuses = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(statuses.iter().filter(|status| **status == OK).count(), 1);
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|status| **status == INVALID_ARGUMENT)
+                .count(),
+            1
+        );
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
+    }
+
+    #[test]
+    fn owner_destroy_waits_for_an_active_search() {
+        let owner = airpulse_search_owner_create();
+        let owner_state = get_owner(owner);
+        let index = create_populated_index(owner);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let search_thread = {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            thread::spawn(move || {
+                set_input(b"blue".to_vec());
+                set_callback_block(entered, release);
+                TEST_HANDLE.with(|handle| handle.set(0));
+                airpulse_search_index_search(
+                    index,
+                    4,
+                    Some(copy_test_input),
+                    Some(store_test_handle),
+                )
+            })
+        };
+        entered.wait();
+        let (finished, completion) = mpsc::channel();
+        let destroy_thread = thread::spawn(move || {
+            let status = airpulse_search_owner_destroy(owner);
+            finished.send(status).unwrap();
+        });
+        wait_until_owner_stops_accepting(&owner_state);
+        assert!(
+            completion
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        release.wait();
+        assert_eq!(search_thread.join().unwrap(), OK);
+        assert_eq!(completion.recv().unwrap(), OK);
+        destroy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn owner_destroy_waits_for_an_active_replacement() {
+        let owner = airpulse_search_owner_create();
+        let owner_state = get_owner(owner);
+        let index = create_populated_index(owner);
+        let payload = encode(&[("song-2", "New", "Artist", "Album")]);
+        let payload_len = payload.len();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let replace_thread = {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            thread::spawn(move || {
+                set_input(payload);
+                set_callback_block(entered, release);
+                airpulse_search_index_replace(index, payload_len, Some(copy_test_input))
+            })
+        };
+        entered.wait();
+        let (finished, completion) = mpsc::channel();
+        let destroy_thread = thread::spawn(move || {
+            let status = airpulse_search_owner_destroy(owner);
+            finished.send(status).unwrap();
+        });
+        wait_until_owner_stops_accepting(&owner_state);
+        assert!(
+            completion
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        release.wait();
+        assert_eq!(replace_thread.join().unwrap(), OK);
+        assert_eq!(completion.recv().unwrap(), OK);
+        destroy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn owners_are_isolated_and_ids_are_not_reused() {
+        let first = airpulse_search_owner_create();
+        let first_index = create_populated_index(first);
+        assert_eq!(airpulse_search_owner_destroy(first), OK);
+
+        let second = airpulse_search_owner_create();
+        assert_ne!(first, second);
+        let second_index = create_populated_index(second);
+        assert_eq!(search(second_index, b"blue").unwrap().1, ["song-1"]);
+        assert_eq!(airpulse_search_index_destroy(first_index), INVALID_ARGUMENT);
+        assert_eq!(airpulse_search_owner_destroy(second), OK);
+    }
+
+    #[test]
+    fn concurrent_resource_registration_is_reclaimed_by_owner_destroy() {
         let owner_id = airpulse_search_owner_create();
-        let index = airpulse_search_index_create_for_owner(owner_id);
-        assert!(!index.is_null());
-        let buffer = airpulse_search_owner_allocate_buffer(owner_id, 16);
-        assert!(!buffer.is_null());
-
-        let records = encode(&[("song-1", "Café", "Artist", "Album")]);
-        assert_eq!(
-            airpulse_search_index_replace(index, records.as_ptr(), records.len()),
-            OK
-        );
-        let query = "café".as_bytes();
-        let mut results = std::ptr::null_mut();
-        assert_eq!(
-            airpulse_search_index_search(index, query.as_ptr(), query.len(), &mut results),
-            OK
-        );
-        assert!(!results.is_null());
-
-        let index_address = index as usize;
-        let results_address = results as usize;
-        let buffer_address = buffer as usize;
-        assert_eq!(airpulse_search_owner_destroy(owner_id), OK);
-
-        let resources = resources()
+        let owner = get_owner(owner_id);
+        let operation = owner.enter().unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let create_thread = {
+            let owner = Arc::clone(&owner);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            thread::spawn(move || {
+                entered.wait();
+                release.wait();
+                create_resource(
+                    Some(owner),
+                    owner_id,
+                    ResourceKind::Index,
+                    ResourceValue::Index(RwLock::new(SearchIndex::default())),
+                )
+                .unwrap()
+            })
+        };
+        entered.wait();
+        let (finished, completion) = mpsc::channel();
+        let destroy_thread = thread::spawn(move || {
+            let status = airpulse_search_owner_destroy(owner_id);
+            finished.send(status).unwrap();
+        });
+        while owner
+            .lifecycle
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert!(!resources.contains_key(&index_address));
-        assert!(!resources.contains_key(&results_address));
-        assert!(!resources.contains_key(&buffer_address));
-        drop(resources);
-        assert_eq!(airpulse_search_owner_destroy(owner_id), OK);
-    }
-
-    #[test]
-    fn index_replacement_is_atomic_for_invalid_payloads() {
-        let index = airpulse_search_index_create();
-        let valid = encode(&[("song-1", "One", "Artist", "Album")]);
-        assert_eq!(
-            airpulse_search_index_replace(index, valid.as_ptr(), valid.len()),
-            OK
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accepting
+        {
+            thread::yield_now();
+        }
+        release.wait();
+        let handle = create_thread.join().unwrap();
+        drop(operation);
+        assert_eq!(completion.recv().unwrap(), OK);
+        destroy_thread.join().unwrap();
+        assert_ne!(handle, 0);
+        assert_eq!(airpulse_search_index_destroy(handle), INVALID_ARGUMENT);
+        assert!(
+            !registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .resources
+                .contains_key(&handle)
         );
-        let invalid = [0, 0, 0, 0, 1];
-        assert_eq!(
-            airpulse_search_index_replace(index, invalid.as_ptr(), invalid.len()),
-            MALFORMED_INPUT
-        );
-        let query = "one".as_bytes();
-        let mut results = std::ptr::null_mut();
-        assert_eq!(
-            airpulse_search_index_search(index, query.as_ptr(), query.len(), &mut results),
-            OK
-        );
-        assert_eq!(airpulse_search_results_count(results), 1);
-        assert_eq!(airpulse_search_results_destroy(results), OK);
-        assert_eq!(airpulse_search_index_destroy(index), OK);
     }
 }
