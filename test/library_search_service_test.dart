@@ -5,6 +5,7 @@ import 'package:airpulse/domain/entities/album.dart';
 import 'package:airpulse/domain/entities/artist.dart';
 import 'package:airpulse/domain/entities/playlist.dart';
 import 'package:airpulse/domain/entities/song.dart';
+import 'package:airpulse/domain/entities/song_deletion_result.dart';
 import 'package:airpulse/presentation/providers/library_provider.dart';
 import 'package:airpulse/services/library_search_ffi.dart';
 import 'package:airpulse/services/library_search_service.dart';
@@ -86,6 +87,8 @@ class _TestLibraryService extends LibraryService {
   _TestLibraryService(this.songs);
 
   List<Song> songs;
+  Object? deletionError;
+  SongDeletionResult Function(List<Song> songs)? deletionResult;
 
   @override
   Future<bool> requestPermissions() async => true;
@@ -103,7 +106,28 @@ class _TestLibraryService extends LibraryService {
   Future<List<Playlist>> getAllPlaylists() async => const [];
 
   @override
-  Future<void> deleteSongsFromDevice(List<Song> songs) async {}
+  Future<SongDeletionResult> deleteSongsFromDevice(List<Song> songs) async {
+    final error = deletionError;
+    if (error != null) throw error;
+    return deletionResult?.call(songs) ??
+        SongDeletionResult(
+          status: SongDeletionStatus.completed,
+          deletedSongIds: songs.map((song) => song.id).toSet(),
+        );
+  }
+}
+
+class _ControlledLibraryService extends _TestLibraryService {
+  _ControlledLibraryService() : super(const []);
+
+  final List<Completer<List<Song>>> fetches = [];
+
+  @override
+  Future<List<Song>> getAllSongs() {
+    final fetch = Completer<List<Song>>();
+    fetches.add(fetch);
+    return fetch.future;
+  }
 }
 
 Future<void> _waitFor(bool Function() condition) async {
@@ -306,7 +330,140 @@ void main() {
       await provider.deleteSongs([newSong.id]);
       await _waitFor(() => engine.updateCount >= 3);
       expect(engine.indexedSongs, isEmpty);
+      provider.setSearchQuery('second');
+      await _waitFor(() => engine.searchedQueries.contains('second'));
+      expect(provider.songs, isEmpty);
 
+      provider.dispose();
+      await Future<void>.delayed(Duration.zero);
+    },
+  );
+
+  test(
+    'LibraryProvider preserves a file-picker addition across an older load',
+    () async {
+      final oldSong = _song('old', title: 'Old Library');
+      final addedSong = _song('added', title: 'Added Marker');
+      final library = _ControlledLibraryService();
+      final engine = _RecordingEngine();
+      final provider = LibraryProvider(
+        library,
+        searchService: LibrarySearchService(nativeEngine: engine),
+      );
+
+      final load = provider.loadLibrary();
+      await _waitFor(() => library.fetches.length == 1);
+      provider.addSongsToCatalog([addedSong]);
+      await _waitFor(() => engine.indexedSongs.contains(addedSong));
+
+      library.fetches[0].complete([oldSong]);
+      await _waitFor(() => library.fetches.length == 2);
+      library.fetches[1].complete([oldSong]);
+      await load;
+      await _waitFor(
+        () =>
+            engine.indexedSongs.length == 2 &&
+            engine.indexedSongs.contains(addedSong),
+      );
+
+      expect(provider.songs, [oldSong, addedSong]);
+      expect(engine.indexedSongs, [oldSong, addedSong]);
+
+      provider.setSearchQuery('added marker');
+      await _waitFor(() => provider.songs.length == 1);
+      expect(provider.songs.single, addedSong);
+      provider.dispose();
+      await Future<void>.delayed(Duration.zero);
+    },
+  );
+
+  test(
+    'LibraryProvider removes only IDs confirmed by a partial deletion',
+    () async {
+      final songs = [
+        _song('first', title: 'First Marker'),
+        _song('second', title: 'Second Marker'),
+      ];
+      final library = _TestLibraryService(songs)
+        ..deletionResult = (requested) => SongDeletionResult(
+          status: SongDeletionStatus.partial,
+          deletedSongIds: {requested.first.id},
+          message: 'One item could not be deleted.',
+        );
+      final engine = _RecordingEngine();
+      final provider = LibraryProvider(
+        library,
+        searchService: LibrarySearchService(nativeEngine: engine),
+      );
+      await provider.loadLibrary();
+      await _waitFor(() => engine.updateCount == 1);
+
+      await provider.deleteSongs(['first', 'second']);
+      await _waitFor(() => engine.updateCount == 2);
+
+      expect(provider.songs, [songs[1]]);
+      expect(engine.indexedSongs, [songs[1]]);
+      provider.dispose();
+      await Future<void>.delayed(Duration.zero);
+    },
+  );
+
+  test(
+    'LibraryProvider preserves songs and index after cancelled or rejected deletion',
+    () async {
+      for (final status in [
+        SongDeletionStatus.cancelled,
+        SongDeletionStatus.rejected,
+        SongDeletionStatus.failed,
+      ]) {
+        final song = _song('song-${status.name}', title: 'Keep Me');
+        final library = _TestLibraryService([song])
+          ..deletionResult = (_) =>
+              SongDeletionResult(status: status, deletedSongIds: const {});
+        final engine = _RecordingEngine();
+        final provider = LibraryProvider(
+          library,
+          searchService: LibrarySearchService(nativeEngine: engine),
+        );
+        await provider.loadLibrary();
+        await _waitFor(() => engine.updateCount == 1);
+
+        await provider.deleteSongs([song.id]);
+
+        expect(provider.songs, [song], reason: status.name);
+        expect(engine.indexedSongs, [song], reason: status.name);
+        expect(engine.updateCount, 1, reason: status.name);
+        provider.setSearchQuery('keep me');
+        await _waitFor(() => engine.searchedQueries.contains('keep me'));
+        expect(provider.songs, [song], reason: status.name);
+        provider.dispose();
+        await Future<void>.delayed(Duration.zero);
+      }
+    },
+  );
+
+  test(
+    'LibraryProvider preserves songs and index after a deletion error',
+    () async {
+      final song = _song('song', title: 'Keep Me');
+      final library = _TestLibraryService([song])
+        ..deletionError = StateError('system deletion error');
+      final engine = _RecordingEngine();
+      final provider = LibraryProvider(
+        library,
+        searchService: LibrarySearchService(nativeEngine: engine),
+      );
+      await provider.loadLibrary();
+      await _waitFor(() => engine.updateCount == 1);
+
+      await expectLater(
+        provider.deleteSongs([song.id]),
+        throwsA(isA<StateError>()),
+      );
+
+      expect(provider.songs, [song]);
+      expect(engine.indexedSongs, [song]);
+      expect(engine.updateCount, 1);
       provider.dispose();
       await Future<void>.delayed(Duration.zero);
     },

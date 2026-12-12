@@ -1,4 +1,5 @@
 import '../entities/song.dart';
+import '../entities/song_deletion_result.dart';
 import '../entities/album.dart';
 import '../entities/artist.dart';
 import '../entities/playlist.dart';
@@ -14,6 +15,6 @@ abstract class LibraryRepository {
   Future<void> addSongToPlaylist(String playlistId, Song song);
   Future<void> removeSongFromPlaylist(String playlistId, String songId);
   Future<void> deletePlaylist(String playlistId);
-  Future<void> deleteSongsFromDevice(List<Song> songs);
+  Future<SongDeletionResult> deleteSongsFromDevice(List<Song> songs);
   Stream<List<Song>> watchSongs();
 }

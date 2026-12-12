@@ -8,6 +8,7 @@
 library;
 
 import '../domain/entities/song.dart';
+import '../domain/entities/song_deletion_result.dart';
 import '../domain/entities/album.dart';
 import '../domain/entities/artist.dart';
 import '../domain/entities/playlist.dart';
@@ -51,7 +52,7 @@ class LibraryServiceOptimized {
   Future<void> deletePlaylist(String playlistId) =>
       _repo.deletePlaylist(playlistId);
 
-  Future<void> deleteSongsFromDevice(List<Song> songs) =>
+  Future<SongDeletionResult> deleteSongsFromDevice(List<Song> songs) =>
       _repo.deleteSongsFromDevice(songs);
 
   Stream<List<Song>> watchSongs() => _repo.watchSongs();

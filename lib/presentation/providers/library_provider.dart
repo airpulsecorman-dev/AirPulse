@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:uuid/uuid.dart';
 import '../../domain/entities/song.dart';
+import '../../domain/entities/song_deletion_result.dart';
 import '../../domain/entities/album.dart';
 import '../../domain/entities/artist.dart';
 import '../../domain/entities/playlist.dart';
@@ -29,7 +30,12 @@ class LibraryProvider extends ChangeNotifier {
   bool _cancelled = false;
   bool _hasSuccessfulLoad = false;
   int _loadGeneration = 0;
+  int _libraryRevision = 0;
   int _searchRevision = 0;
+  bool _searchIndexDirty = false;
+  final Map<String, Song> _filePickerSongs = {};
+  List<Song> _indexedSongs = const [];
+  List<Song>? _pendingIndexSongs;
   Timer? _searchDebounce;
   String? _pendingSearchQuery;
   int? _pendingSearchRevision;
@@ -135,12 +141,13 @@ class LibraryProvider extends ChangeNotifier {
           }
           if (_disposed || generation != _loadGeneration) break;
         }
+        final revisionAtFetch = _libraryRevision;
         final songsStopwatch = AirPulsePerformanceMetrics.isEnabled
             ? AirPulsePerformanceMetrics.stopwatch()
             : null;
-        final songs = await _libraryService.getAllSongs();
+        final fetchedSongs = await _libraryService.getAllSongs();
         if (AirPulsePerformanceMetrics.isEnabled) {
-          songCount = songs.length;
+          songCount = fetchedSongs.length;
           AirPulsePerformanceMetrics.log(
             'library_songs_fetch',
             stopwatch: songsStopwatch,
@@ -148,10 +155,22 @@ class LibraryProvider extends ChangeNotifier {
           );
         }
         if (_disposed || generation != _loadGeneration) break;
-        _songs = songs;
-        _rebuildSongLookup();
-        _refreshSearchResults();
-        _scheduleSearchIndexUpdate();
+        if (revisionAtFetch != _libraryRevision) {
+          _refreshPending = true;
+          continue;
+        }
+        final songs = _mergeFilePickerSongs(fetchedSongs);
+        final catalogChanged = !_sameCatalog(_songs, songs);
+        if (catalogChanged || !_hasSuccessfulLoad) {
+          final indexChanged = !_sameSearchIndex(_songs, songs);
+          _songs = songs;
+          if (catalogChanged) _libraryRevision++;
+          _rebuildSongLookup();
+          _refreshSearchResults();
+          if (catalogChanged) _synchronizeSearchIndex(indexChanged);
+        } else if (_searchIndexDirty) {
+          _scheduleSearchIndexUpdate();
+        }
         final albumsStopwatch = AirPulsePerformanceMetrics.isEnabled
             ? AirPulsePerformanceMetrics.stopwatch()
             : null;
@@ -253,6 +272,8 @@ class LibraryProvider extends ChangeNotifier {
     _pendingSearchReady = false;
     if (query.isEmpty) {
       _searchResults = _songs;
+    } else if (_searchIndexDirty) {
+      _searchResults = _filterSongs(_songs, query);
     } else {
       _searchResults = const [];
       _queueNativeSearch(query, revision);
@@ -303,11 +324,15 @@ class LibraryProvider extends ChangeNotifier {
       );
     }).toList();
 
-    _songs = [..._songs, ...newSongs];
-    _rebuildSongLookup();
-    _refreshSearchResults();
-    _scheduleSearchIndexUpdate();
-    notifyListeners();
+    addSongsToCatalog(newSongs);
+  }
+
+  void addSongsToCatalog(List<Song> songs) {
+    if (_disposed || songs.isEmpty) return;
+    for (final song in songs) {
+      _filePickerSongs[song.id] = song;
+    }
+    _applyLibraryMutation([..._songs, ...songs]);
   }
 
   Future<void> deletePlaylist(String playlistId) async {
@@ -320,13 +345,30 @@ class LibraryProvider extends ChangeNotifier {
   Future<void> deleteSongs(List<String> ids) async {
     final idSet = ids.toSet();
     final toDelete = _songs.where((s) => idSet.contains(s.id)).toList();
-    await _libraryService.deleteSongsFromDevice(toDelete);
+    if (toDelete.isEmpty) return;
+    final result = await _libraryService.deleteSongsFromDevice(toDelete);
     if (_disposed) return;
-    _songs = _songs.where((s) => !idSet.contains(s.id)).toList();
-    _rebuildSongLookup();
-    _refreshSearchResults();
-    _scheduleSearchIndexUpdate();
-    notifyListeners();
+    if (result.status == SongDeletionStatus.failed ||
+        result.status == SongDeletionStatus.rejected ||
+        result.status == SongDeletionStatus.partial) {
+      debugPrint(
+        'LibraryProvider: song deletion ${result.status.name}: '
+        '${result.message ?? 'No songs were confirmed as deleted.'}',
+      );
+    }
+    final confirmedIds = result.deletedSongIds.intersection(idSet);
+    if (confirmedIds.isEmpty) return;
+    if (result.status == SongDeletionStatus.completed &&
+        !confirmedIds.containsAll(toDelete.map((song) => song.id))) {
+      debugPrint(
+        'LibraryProvider: completed deletion response omitted requested IDs.',
+      );
+      return;
+    }
+    _filePickerSongs.removeWhere((id, _) => confirmedIds.contains(id));
+    _applyLibraryMutation(
+      _songs.where((song) => !confirmedIds.contains(song.id)).toList(),
+    );
   }
 
   Future<void> _refreshPlaylists() async {
@@ -347,18 +389,114 @@ class LibraryProvider extends ChangeNotifier {
     _searchResults = _searchQuery.isEmpty ? _songs : const [];
   }
 
-  void _scheduleSearchIndexUpdate() {
+  List<Song> _mergeFilePickerSongs(List<Song> fetchedSongs) {
+    final fetchedPaths = fetchedSongs.map((song) => song.filePath).toSet();
+    _filePickerSongs.removeWhere(
+      (_, song) => fetchedPaths.contains(song.filePath),
+    );
+    if (_filePickerSongs.isEmpty) return fetchedSongs;
+    final additions = _filePickerSongs.values.where(
+      (song) => !fetchedPaths.contains(song.filePath),
+    );
+    return [...fetchedSongs, ...additions];
+  }
+
+  void _applyLibraryMutation(List<Song> songs) {
+    if (_sameCatalog(_songs, songs)) return;
+    final indexChanged = !_sameSearchIndex(_songs, songs);
+    _songs = songs;
+    _libraryRevision++;
+    if (_isLoading) _refreshPending = true;
+    _rebuildSongLookup();
+    _refreshSearchResults();
+    _synchronizeSearchIndex(indexChanged);
+    notifyListeners();
+  }
+
+  void _synchronizeSearchIndex(bool indexChanged) {
+    if (indexChanged || _searchIndexDirty) {
+      _scheduleSearchIndexUpdate();
+      return;
+    }
+
+    final revision = _invalidatePendingSearch();
+    if (_searchQuery.isNotEmpty) {
+      _queueNativeSearch(_searchQuery, revision);
+    }
+  }
+
+  int _invalidatePendingSearch() {
     final revision = ++_searchRevision;
     _searchDebounce?.cancel();
     _searchDebounce = null;
     _pendingSearchQuery = null;
     _pendingSearchRevision = null;
     _pendingSearchReady = false;
+    return revision;
+  }
+
+  bool _sameCatalog(List<Song> first, List<Song> second) {
+    if (first.length != second.length) return false;
+    for (var index = 0; index < first.length; index++) {
+      final a = first[index];
+      final b = second[index];
+      if (a.id != b.id ||
+          a.title != b.title ||
+          a.artist != b.artist ||
+          a.album != b.album ||
+          a.filePath != b.filePath ||
+          a.duration != b.duration ||
+          a.artworkPath != b.artworkPath ||
+          a.trackNumber != b.trackNumber ||
+          a.dateAdded != b.dateAdded) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool _sameSearchIndex(List<Song> first, List<Song> second) {
+    if (first.length != second.length) return false;
+    for (var index = 0; index < first.length; index++) {
+      final a = first[index];
+      final b = second[index];
+      if (a.id != b.id ||
+          a.title != b.title ||
+          a.artist != b.artist ||
+          a.album != b.album) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void _scheduleSearchIndexUpdate() {
+    final revision = _invalidatePendingSearch();
     final songs = List<Song>.of(_songs, growable: false);
+    if (_sameSearchIndex(_indexedSongs, songs) &&
+        (_pendingIndexSongs == null ||
+            _sameSearchIndex(_pendingIndexSongs!, songs))) {
+      if (_searchQuery.isNotEmpty) {
+        if (_searchIndexDirty) {
+          _searchResults = _filterSongs(_songs, _searchQuery);
+          notifyListeners();
+        } else {
+          _queueNativeSearch(_searchQuery, revision);
+        }
+      }
+      return;
+    }
+    _searchIndexDirty = true;
+    _pendingIndexSongs = songs;
     unawaited(
       _searchService
           .updateIndex(songs)
           .then((_) {
+            _indexedSongs = songs;
+            _searchIndexDirty = !_sameSearchIndex(_indexedSongs, _songs);
+            if (identical(_pendingIndexSongs, songs)) {
+              _pendingIndexSongs = null;
+            }
             if (!_disposed &&
                 _searchQuery.isNotEmpty &&
                 revision == _searchRevision) {
@@ -366,11 +504,16 @@ class LibraryProvider extends ChangeNotifier {
             }
           })
           .catchError((Object error, StackTrace stackTrace) {
+            if (identical(_pendingIndexSongs, songs)) {
+              _pendingIndexSongs = null;
+            }
+            _searchIndexDirty = !_sameSearchIndex(_indexedSongs, _songs);
             _reportSearchFailure('update index', error, stackTrace);
             if (!_disposed &&
                 _searchQuery.isNotEmpty &&
                 revision == _searchRevision) {
-              _queueNativeSearch(_searchQuery, revision);
+              _searchResults = _filterSongs(_songs, _searchQuery);
+              notifyListeners();
             }
           }),
     );

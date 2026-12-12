@@ -17,7 +17,9 @@ import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.plugin.common.MethodChannel;
 import java.io.File;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -42,6 +44,9 @@ public class MainActivity extends AudioServiceActivity {
     private VolumeListener volumeListener;
     private MethodChannel volumeChannel;
     private MethodChannel.Result pendingDeleteResult;
+    private List<String> pendingDeleteUriSongIds;
+    private List<String> pendingDeleteDirectSongIds;
+    private int pendingDeleteSongCount;
 
     // ngrok state
     private Session ngrokSession;
@@ -163,8 +168,17 @@ public class MainActivity extends AudioServiceActivity {
 
     private void deleteSongsNative(List<String> filePaths, List<String> songIds,
             MethodChannel.Result result) {
+        if (pendingDeleteResult != null) {
+            result.success(deleteSongsResult(
+                    "rejected",
+                    new ArrayList<>(),
+                    "Another song deletion is awaiting confirmation."));
+            return;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             List<Uri> uris = new ArrayList<>();
+            List<String> uriSongIds = new ArrayList<>();
+            List<String> directlyDeletedSongIds = new ArrayList<>();
             ContentResolver resolver = getContentResolver();
 
             for (int i = 0; i < songIds.size(); i++) {
@@ -172,9 +186,11 @@ public class MainActivity extends AudioServiceActivity {
                     long id = Long.parseLong(songIds.get(i));
                     uris.add(ContentUris.withAppendedId(
                             MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id));
+                    uriSongIds.add(songIds.get(i));
                 } catch (NumberFormatException e) {
-                    if (i < filePaths.size())
-                        deleteByPath(filePaths.get(i));
+                    if (i < filePaths.size() && deleteByPath(filePaths.get(i))) {
+                        directlyDeletedSongIds.add(songIds.get(i));
+                    }
                 }
             }
 
@@ -182,18 +198,37 @@ public class MainActivity extends AudioServiceActivity {
                 try {
                     IntentSender intentSender = MediaStore.createDeleteRequest(resolver, uris).getIntentSender();
                     pendingDeleteResult = result;
+                    pendingDeleteUriSongIds = uriSongIds;
+                    pendingDeleteDirectSongIds = directlyDeletedSongIds;
+                    pendingDeleteSongCount = songIds.size();
                     startIntentSenderForResult(intentSender, REQUEST_DELETE, null, 0, 0, 0);
                 } catch (Exception e) {
-                    result.error("DELETE_ERROR", e.getMessage(), null);
+                    result.success(deleteSongsResult(
+                            directlyDeletedSongIds.isEmpty() ? "failed" : "partial",
+                            directlyDeletedSongIds,
+                            e.getMessage()));
+                    pendingDeleteResult = null;
+                    pendingDeleteUriSongIds = null;
+                    pendingDeleteDirectSongIds = null;
+                    pendingDeleteSongCount = 0;
                 }
             } else {
-                result.success(true);
+                result.success(deleteSongsResult(
+                        deletionStatus(directlyDeletedSongIds, songIds.size(), false),
+                        directlyDeletedSongIds,
+                        null));
             }
         } else {
-            boolean allOk = true;
-            for (String path : filePaths)
-                allOk &= deleteByPath(path);
-            result.success(allOk);
+            List<String> deletedSongIds = new ArrayList<>();
+            for (int i = 0; i < filePaths.size(); i++) {
+                if (deleteByPath(filePaths.get(i)) && i < songIds.size()) {
+                    deletedSongIds.add(songIds.get(i));
+                }
+            }
+            result.success(deleteSongsResult(
+                    deletionStatus(deletedSongIds, songIds.size(), false),
+                    deletedSongIds,
+                    null));
         }
     }
 
@@ -201,9 +236,43 @@ public class MainActivity extends AudioServiceActivity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQUEST_DELETE && pendingDeleteResult != null) {
-            pendingDeleteResult.success(resultCode == Activity.RESULT_OK);
+            List<String> deletedSongIds = new ArrayList<>(pendingDeleteDirectSongIds);
+            boolean confirmed = resultCode == Activity.RESULT_OK;
+            if (confirmed) {
+                deletedSongIds.addAll(pendingDeleteUriSongIds);
+            }
+            String status = deletionStatus(
+                    deletedSongIds,
+                    pendingDeleteSongCount,
+                    !confirmed);
+            pendingDeleteResult.success(deleteSongsResult(status, deletedSongIds, null));
             pendingDeleteResult = null;
+            pendingDeleteUriSongIds = null;
+            pendingDeleteDirectSongIds = null;
+            pendingDeleteSongCount = 0;
         }
+    }
+
+    private String deletionStatus(List<String> deletedSongIds, int requestedCount,
+            boolean cancelled) {
+        if (requestedCount == 0 || deletedSongIds.size() >= requestedCount) {
+            return "completed";
+        }
+        if (!deletedSongIds.isEmpty()) {
+            return "partial";
+        }
+        return cancelled ? "cancelled" : "failed";
+    }
+
+    private Map<String, Object> deleteSongsResult(String status,
+            List<String> deletedSongIds, String message) {
+        Map<String, Object> response = new HashMap<>();
+        response.put("status", status);
+        response.put("deletedSongIds", new ArrayList<>(deletedSongIds));
+        if (message != null) {
+            response.put("message", message);
+        }
+        return response;
     }
 
     private boolean deleteByPath(String path) {

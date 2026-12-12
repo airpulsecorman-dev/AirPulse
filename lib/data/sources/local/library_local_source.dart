@@ -8,6 +8,7 @@ import 'package:on_audio_query/on_audio_query.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../../../domain/entities/song.dart';
+import '../../../domain/entities/song_deletion_result.dart';
 import '../../models/song_model.dart' as app_models;
 import '../../../core/debug/performance_metrics.dart';
 
@@ -268,30 +269,102 @@ class LibraryLocalSource {
 
   static const _libraryChannel = MethodChannel('com.airpulse/library');
 
-  Future<void> deleteSongs(List<Song> songs) async {
-    if (kIsWeb) return;
+  Future<SongDeletionResult> deleteSongs(List<Song> songs) async {
+    if (songs.isEmpty) {
+      return SongDeletionResult(
+        status: SongDeletionStatus.completed,
+        deletedSongIds: const {},
+      );
+    }
+    if (kIsWeb) {
+      return SongDeletionResult(
+        status: SongDeletionStatus.failed,
+        deletedSongIds: const {},
+        message: 'Song deletion is not supported on web.',
+      );
+    }
     if (Platform.isAndroid) {
-      // En Android usamos el canal nativo que llama MediaStore.createDeleteRequest()
-      // en Android 11+ (muestra diálogo del sistema) o File.delete() en versiones anteriores.
       final filePaths = songs.map((s) => s.filePath).toList();
       final songIds = songs.map((s) => s.id).toList();
-      try {
-        await _libraryChannel.invokeMethod('deleteSongs', {
-          'filePaths': filePaths,
-          'songIds': songIds,
-        });
-      } catch (e) {
-        log('[AirPulse] Error al borrar canciones: $e');
+      final response = await _libraryChannel.invokeMapMethod<String, Object?>(
+        'deleteSongs',
+        {'filePaths': filePaths, 'songIds': songIds},
+      );
+      if (response == null ||
+          response['status'] is! String ||
+          response['deletedSongIds'] is! List) {
+        throw const FormatException(
+          'The native song deletion response is malformed.',
+        );
       }
-    } else {
-      // macOS / iOS: eliminar directamente el archivo
-      for (final song in songs) {
-        try {
-          final file = File(song.filePath);
-          if (await file.exists()) await file.delete();
-        } catch (_) {}
+
+      final statusName = response['status']! as String;
+      final status = switch (statusName) {
+        'completed' => SongDeletionStatus.completed,
+        'cancelled' => SongDeletionStatus.cancelled,
+        'rejected' => SongDeletionStatus.rejected,
+        'partial' => SongDeletionStatus.partial,
+        'failed' => SongDeletionStatus.failed,
+        _ => null,
+      };
+      if (status == null) {
+        throw FormatException(
+          'Unknown native song deletion status: $statusName',
+        );
+      }
+      final rawDeletedIds = response['deletedSongIds']! as List;
+      if (rawDeletedIds.any((id) => id is! String)) {
+        throw const FormatException(
+          'The native song deletion response contains an invalid song ID.',
+        );
+      }
+      final deletedSongIds = rawDeletedIds.cast<String>().toSet();
+      final requestedIds = songIds.toSet();
+      if (!requestedIds.containsAll(deletedSongIds) ||
+          (status == SongDeletionStatus.completed &&
+              !deletedSongIds.containsAll(requestedIds))) {
+        throw const FormatException(
+          'The native song deletion response does not match the request.',
+        );
+      }
+      return SongDeletionResult(
+        status: status,
+        deletedSongIds: deletedSongIds,
+        message: response['message'] as String?,
+      );
+    }
+
+    final deletedSongIds = <String>{};
+    final failures = <String>[];
+    for (final song in songs) {
+      try {
+        final file = File(song.filePath);
+        if (!await file.exists()) {
+          failures.add('The song file could not be verified before deletion.');
+          continue;
+        }
+        await file.delete();
+        if (!await file.exists()) {
+          deletedSongIds.add(song.id);
+        } else {
+          failures.add('A song file still exists after deletion.');
+        }
+      } catch (error) {
+        failures.add(error.toString());
+        log('[AirPulse] Error al borrar una canción: $error');
       }
     }
+
+    final status = deletedSongIds.isEmpty
+        ? SongDeletionStatus.failed
+        : failures.isEmpty
+        ? SongDeletionStatus.completed
+        : SongDeletionStatus.partial;
+    return SongDeletionResult(
+      status: status,
+      deletedSongIds: deletedSongIds,
+      message: failures.isEmpty ? null : failures.join('\n'),
+    );
   }
 
   Future<List<Song>> searchSongs(String query) async {

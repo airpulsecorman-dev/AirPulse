@@ -372,9 +372,9 @@ class LibraryProviderOptimized extends ChangeNotifier {
     final songsToDelete = _allSongs
         .where((s) => songIds.contains(s.id))
         .toList();
-    await _libraryService.deleteSongsFromDevice(songsToDelete);
+    final result = await _libraryService.deleteSongsFromDevice(songsToDelete);
     if (_disposed) return;
-    if (_isLoading) return;
+    if (result.deletedSongIds.isEmpty) return;
     await loadLibrary();
   }
 

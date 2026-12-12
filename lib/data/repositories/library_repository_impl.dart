@@ -1,5 +1,6 @@
 import 'dart:async';
 import '../../domain/entities/song.dart';
+import '../../domain/entities/song_deletion_result.dart';
 import '../../domain/entities/album.dart';
 import '../../domain/entities/artist.dart';
 import '../../domain/entities/playlist.dart';
@@ -110,7 +111,7 @@ class LibraryRepositoryImpl implements LibraryRepository {
   }
 
   @override
-  Future<void> deleteSongsFromDevice(List<Song> songs) =>
+  Future<SongDeletionResult> deleteSongsFromDevice(List<Song> songs) =>
       _localSource.deleteSongs(songs);
 
   @override
