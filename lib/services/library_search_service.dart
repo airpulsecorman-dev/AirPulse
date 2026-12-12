@@ -4,7 +4,8 @@ import 'package:flutter/foundation.dart';
 
 import '../domain/entities/song.dart';
 import 'library_search_ffi_stub.dart'
-    if (dart.library.ffi) 'library_search_ffi.dart' as native_search;
+    if (dart.library.ffi) 'library_search_ffi.dart'
+    as native_search;
 
 abstract class LibrarySearchEngine {
   Future<void> initialize();
@@ -18,7 +19,7 @@ abstract class LibrarySearchEngine {
 }
 
 class DartLibrarySearchEngine extends LibrarySearchEngine {
-  List<_SearchRecord> _records = const [];
+  List<Song> _songs = const [];
   bool _closed = false;
   Duration? _lastIndexDuration;
   Duration? _lastSearchDuration;
@@ -38,16 +39,7 @@ class DartLibrarySearchEngine extends LibrarySearchEngine {
   Future<void> updateIndex(List<Song> songs) async {
     if (_closed) throw StateError('The search engine is closed.');
     final stopwatch = Stopwatch()..start();
-    _records = songs
-        .map(
-          (song) => _SearchRecord(
-            id: song.id,
-            title: song.title.toLowerCase(),
-            artist: song.artist.toLowerCase(),
-            album: song.album.toLowerCase(),
-          ),
-        )
-        .toList(growable: false);
+    _songs = songs;
     stopwatch.stop();
     _lastIndexDuration = stopwatch.elapsed;
   }
@@ -57,15 +49,15 @@ class DartLibrarySearchEngine extends LibrarySearchEngine {
     if (_closed) throw StateError('The search engine is closed.');
     final stopwatch = Stopwatch()..start();
     final normalizedQuery = query.toLowerCase();
-    final matches = _records
+    final matches = _songs
         .where(
-          (record) =>
+          (song) =>
               normalizedQuery.isEmpty ||
-              record.title.contains(normalizedQuery) ||
-              record.artist.contains(normalizedQuery) ||
-              record.album.contains(normalizedQuery),
+              song.title.toLowerCase().contains(normalizedQuery) ||
+              song.artist.toLowerCase().contains(normalizedQuery) ||
+              song.album.toLowerCase().contains(normalizedQuery),
         )
-        .map((record) => record.id)
+        .map((song) => song.id)
         .toList(growable: false);
     stopwatch.stop();
     _lastSearchDuration = stopwatch.elapsed;
@@ -75,7 +67,7 @@ class DartLibrarySearchEngine extends LibrarySearchEngine {
   @override
   Future<void> close() async {
     _closed = true;
-    _records = const [];
+    _songs = const [];
   }
 }
 
@@ -110,20 +102,15 @@ class LibrarySearchService {
   Future<void> initialize() => _serialize(_ensureInitialized);
 
   Future<void> updateIndex(List<Song> songs) {
-    final snapshot = List<Song>.unmodifiable(songs);
     return _serialize(() async {
       _ensureOpen();
       await _ensureInitialized();
-      _indexedSongs = snapshot;
+      _indexedSongs = songs;
       try {
-        await _activeEngine!.updateIndex(snapshot);
+        await _activeEngine!.updateIndex(songs);
       } catch (error, stackTrace) {
         if (_activeEngine == _fallbackEngine) rethrow;
-        await _useFallback(
-          'actualizar el índice',
-          error,
-          stackTrace,
-        );
+        await _useFallback('actualizar el índice', error, stackTrace);
       }
     });
   }
@@ -145,9 +132,26 @@ class LibrarySearchService {
     _closed = true;
     final activeEngine = _activeEngine;
     _activeEngine = null;
-    if (activeEngine != null) await activeEngine.close();
+    Object? closeError;
+    StackTrace? closeStackTrace;
+    if (activeEngine != null) {
+      try {
+        await activeEngine.close();
+      } catch (error, stackTrace) {
+        closeError = error;
+        closeStackTrace = stackTrace;
+      }
+    }
     if (_fallbackInitialized && !identical(activeEngine, _fallbackEngine)) {
-      await _fallbackEngine.close();
+      try {
+        await _fallbackEngine.close();
+      } catch (error, stackTrace) {
+        closeError ??= error;
+        closeStackTrace ??= stackTrace;
+      }
+    }
+    if (closeError != null) {
+      Error.throwWithStackTrace(closeError, closeStackTrace!);
     }
   });
 
@@ -189,8 +193,7 @@ class LibrarySearchService {
     _activeEngine = _fallbackEngine;
     await _initializeFallback();
     await _fallbackEngine.updateIndex(_indexedSongs);
-    if (previousEngine != null &&
-        !identical(previousEngine, _fallbackEngine)) {
+    if (previousEngine != null && !identical(previousEngine, _fallbackEngine)) {
       try {
         await previousEngine.close();
       } catch (closeError, closeStackTrace) {
@@ -217,18 +220,4 @@ class LibrarySearchService {
     });
     return completer.future;
   }
-}
-
-class _SearchRecord {
-  const _SearchRecord({
-    required this.id,
-    required this.title,
-    required this.artist,
-    required this.album,
-  });
-
-  final String id;
-  final String title;
-  final String artist;
-  final String album;
 }

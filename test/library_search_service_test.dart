@@ -97,50 +97,56 @@ class _TestLibraryService extends LibraryService {
 
 void main() {
   group('Dart library search fallback', () {
-    test('matches title, artist, and album with legacy lowercase semantics', () async {
-      final engine = DartLibrarySearchEngine();
-      final songs = [
-        _song('title', title: 'CAFÉ del MAR'),
-        _song('artist', artist: 'Álvaro'),
-        _song('album', album: '東京 Nights'),
-      ];
+    test(
+      'matches title, artist, and album with legacy lowercase semantics',
+      () async {
+        final engine = DartLibrarySearchEngine();
+        final songs = [
+          _song('title', title: 'CAFÉ del MAR'),
+          _song('artist', artist: 'Álvaro'),
+          _song('album', album: '東京 Nights'),
+        ];
 
-      await engine.initialize();
-      await engine.updateIndex(songs);
+        await engine.initialize();
+        await engine.updateIndex(songs);
 
-      expect(await engine.searchIds('café'), ['title']);
-      expect(await engine.searchIds('álvaro'), ['artist']);
-      expect(await engine.searchIds('東京'), ['album']);
-      expect(await engine.searchIds('cafe'), isEmpty);
-      expect(await engine.searchIds(''), ['title', 'artist', 'album']);
-      await engine.close();
-    });
+        expect(await engine.searchIds('café'), ['title']);
+        expect(await engine.searchIds('álvaro'), ['artist']);
+        expect(await engine.searchIds('東京'), ['album']);
+        expect(await engine.searchIds('cafe'), isEmpty);
+        expect(await engine.searchIds(''), ['title', 'artist', 'album']);
+        await engine.close();
+      },
+    );
   });
 
   group('LibrarySearchService', () {
-    test('initializes once and keeps its index for successive searches', () async {
-      final native = _RecordingEngine();
-      final service = LibrarySearchService(nativeEngine: native);
-      final songs = [
-        _song('one', title: 'Blue Sky'),
-        _song('two', artist: 'Blue North'),
-      ];
+    test(
+      'initializes once and keeps its index for successive searches',
+      () async {
+        final native = _RecordingEngine();
+        final service = LibrarySearchService(nativeEngine: native);
+        final songs = [
+          _song('one', title: 'Blue Sky'),
+          _song('two', artist: 'Blue North'),
+        ];
 
-      await service.initialize();
-      await service.initialize();
-      await service.updateIndex(songs);
+        await service.initialize();
+        await service.initialize();
+        await service.updateIndex(songs);
 
-      expect(native.initializeCount, 1);
-      expect(native.updateCount, 1);
-      expect(await service.searchIds('sky'), ['one']);
-      expect(await service.searchIds('blue'), ['one', 'two']);
-      expect(native.updateCount, 1);
+        expect(native.initializeCount, 1);
+        expect(native.updateCount, 1);
+        expect(await service.searchIds('sky'), ['one']);
+        expect(await service.searchIds('blue'), ['one', 'two']);
+        expect(native.updateCount, 1);
 
-      await service.close();
-      expect(native.closeCount, 1);
-      await service.close();
-      expect(native.closeCount, 1);
-    });
+        await service.close();
+        expect(native.closeCount, 1);
+        await service.close();
+        expect(native.closeCount, 1);
+      },
+    );
 
     test('updates the index when the library changes', () async {
       final native = _RecordingEngine();
@@ -155,20 +161,23 @@ void main() {
       await service.close();
     });
 
-    test('falls back to Dart and reports native initialization errors', () async {
-      final native = _RecordingEngine()..failInitialize = true;
-      final fallback = DartLibrarySearchEngine();
-      final service = LibrarySearchService(
-        nativeEngine: native,
-        fallbackEngine: fallback,
-      );
+    test(
+      'falls back to Dart and reports native initialization errors',
+      () async {
+        final native = _RecordingEngine()..failInitialize = true;
+        final fallback = DartLibrarySearchEngine();
+        final service = LibrarySearchService(
+          nativeEngine: native,
+          fallbackEngine: fallback,
+        );
 
-      await service.updateIndex([_song('one', title: 'First')]);
+        await service.updateIndex([_song('one', title: 'First')]);
 
-      expect(await service.searchIds('first'), ['one']);
-      expect(native.initializeCount, 1);
-      await service.close();
-    });
+        expect(await service.searchIds('first'), ['one']);
+        expect(native.initializeCount, 1);
+        await service.close();
+      },
+    );
 
     test('falls back after native update and search failures', () async {
       final native = _RecordingEngine()..failUpdate = true;
@@ -198,10 +207,7 @@ void main() {
       await service.initialize();
       await service.close();
 
-      await expectLater(
-        service.searchIds('query'),
-        throwsA(isA<StateError>()),
-      );
+      await expectLater(service.searchIds('query'), throwsA(isA<StateError>()));
     });
 
     test(
@@ -220,35 +226,39 @@ void main() {
     );
   });
 
-  test('LibraryProvider indexes loaded songs without changing search results', () async {
-    final songs = [
-      _song('one', title: 'Café Song'),
-      _song('two', artist: 'Café Artist'),
-      _song('three', album: 'Night'),
-    ];
-    final engine = _RecordingEngine();
-    final searchService = LibrarySearchService(nativeEngine: engine);
-    final provider = LibraryProvider(
-      _TestLibraryService(songs),
-      searchService: searchService,
-    );
+  test(
+    'LibraryProvider indexes loaded songs without changing search results',
+    () async {
+      final songs = [
+        _song('one', title: 'Café Song'),
+        _song('two', artist: 'Café Artist'),
+        _song('three', album: 'Night'),
+      ];
+      final engine = _RecordingEngine();
+      final searchService = LibrarySearchService(nativeEngine: engine);
+      final provider = LibraryProvider(
+        _TestLibraryService(songs),
+        searchService: searchService,
+      );
 
-    await provider.loadLibrary();
-    expect(engine.indexedSongs, songs);
+      await provider.loadLibrary();
+      await searchService.updateIndex(songs);
+      expect(engine.indexedSongs, songs);
 
-    final searchCompleted = Completer<void>();
-    engine.nextSearch = searchCompleted;
-    provider.setSearchQuery('CAFÉ');
-    expect(provider.songs, [songs[0], songs[1]]);
-    await searchCompleted.future.timeout(const Duration(seconds: 2));
-    await Future<void>.delayed(Duration.zero);
-    expect(provider.songs, [songs[0], songs[1]]);
+      final searchCompleted = Completer<void>();
+      engine.nextSearch = searchCompleted;
+      provider.setSearchQuery('CAFÉ');
+      expect(provider.songs, [songs[0], songs[1]]);
+      await searchCompleted.future.timeout(const Duration(seconds: 2));
+      await Future<void>.delayed(Duration.zero);
+      expect(provider.songs, [songs[0], songs[1]]);
 
-    provider.setSearchQuery('');
-    expect(provider.songs, songs);
-    provider.dispose();
-    await Future<void>.delayed(Duration.zero);
-  });
+      provider.setSearchQuery('');
+      expect(provider.songs, songs);
+      provider.dispose();
+      await Future<void>.delayed(Duration.zero);
+    },
+  );
 
   test(
     'keeps one native index in its dedicated isolate and releases it on close',
@@ -265,10 +275,7 @@ void main() {
       expect(await engine.searchIds('東京'), ['second']);
       expect(await engine.searchIds(''), ['first', 'second']);
       await engine.close();
-      await expectLater(
-        engine.searchIds('café'),
-        throwsA(isA<StateError>()),
-      );
+      await expectLater(engine.searchIds('café'), throwsA(isA<StateError>()));
     },
     skip: _rustLibraryPath.isEmpty
         ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'

@@ -16,12 +16,11 @@ if [[ "$configuration" == "Release" || "$configuration" == "Profile" ]]; then
 fi
 
 cd "$crate_dir"
-for target in aarch64-apple-darwin x86_64-apple-darwin; do
-  rustup target add "$target"
-  MACOSX_DEPLOYMENT_TARGET=10.15 cargo build \
-    --profile "$profile" \
-    --target "$target"
-done
+target="aarch64-apple-darwin"
+rustup target add "$target"
+MACOSX_DEPLOYMENT_TARGET=10.15 cargo build \
+  --profile "$profile" \
+  --target "$target"
 
 mkdir -p "$frameworks_dir"
 if [[ "$profile" == "release" ]]; then
@@ -30,10 +29,8 @@ else
   output_suffix="debug"
 fi
 
-lipo -create \
-  "target/aarch64-apple-darwin/$output_suffix/libairpulse_search.dylib" \
-  "target/x86_64-apple-darwin/$output_suffix/libairpulse_search.dylib" \
-  -output "$frameworks_dir/libairpulse_search.dylib"
+cp "target/$target/$output_suffix/libairpulse_search.dylib" \
+  "$frameworks_dir/libairpulse_search.dylib"
 
 if [[ "${CODE_SIGNING_ALLOWED:-NO}" == "YES" ]]; then
   signing_identity="${EXPANDED_CODE_SIGN_IDENTITY:--}"

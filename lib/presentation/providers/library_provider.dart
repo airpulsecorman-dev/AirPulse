@@ -32,10 +32,8 @@ class LibraryProvider extends ChangeNotifier {
   String? _error;
   String _searchQuery = '';
 
-  LibraryProvider(
-    this._libraryService, {
-    LibrarySearchService? searchService,
-  }) : _searchService = searchService ?? LibrarySearchService() {
+  LibraryProvider(this._libraryService, {LibrarySearchService? searchService})
+    : _searchService = searchService ?? LibrarySearchService() {
     unawaited(_initializeSearchEngine());
   }
 
@@ -333,10 +331,9 @@ class LibraryProvider extends ChangeNotifier {
 
   void _scheduleSearchIndexUpdate() {
     final revision = ++_searchRevision;
-    final snapshot = List<Song>.unmodifiable(_songs);
     unawaited(
       _searchService
-          .updateIndex(snapshot)
+          .updateIndex(_songs)
           .then((_) {
             if (!_disposed &&
                 _searchQuery.isNotEmpty &&
@@ -378,10 +375,8 @@ class LibraryProvider extends ChangeNotifier {
                 nativeResults.length == referenceResults.length &&
                 List<bool>.generate(
                   nativeResults.length,
-                  (index) => identical(
-                    nativeResults[index],
-                    referenceResults[index],
-                  ),
+                  (index) =>
+                      identical(nativeResults[index], referenceResults[index]),
                 ).every((matches) => matches);
             if (!preservesReferenceResults) {
               debugPrint(

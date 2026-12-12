@@ -81,14 +81,14 @@ fn parse_records(bytes: &[u8]) -> Result<Vec<SearchRecord>, i32> {
     Ok(records)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn airpulse_search_index_create() -> *mut c_void {
     guarded(std::ptr::null_mut(), || {
         Box::into_raw(Box::<SearchIndex>::default()).cast()
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn airpulse_search_index_destroy(index: *mut c_void) -> i32 {
     guarded(PANIC, || {
         if index.is_null() {
@@ -100,7 +100,7 @@ pub extern "C" fn airpulse_search_index_destroy(index: *mut c_void) -> i32 {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn airpulse_search_index_replace(
     index: *mut c_void,
     data: *const u8,
@@ -123,7 +123,7 @@ pub extern "C" fn airpulse_search_index_replace(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn airpulse_search_index_search(
     index: *mut c_void,
     query: *const u8,
@@ -161,7 +161,7 @@ pub extern "C" fn airpulse_search_index_search(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn airpulse_search_results_count(results: *const c_void) -> usize {
     guarded(0, || {
         if results.is_null() {
@@ -171,7 +171,7 @@ pub extern "C" fn airpulse_search_results_count(results: *const c_void) -> usize
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn airpulse_search_results_id_at(
     results: *const c_void,
     position: usize,
@@ -192,7 +192,7 @@ pub extern "C" fn airpulse_search_results_id_at(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn airpulse_search_results_destroy(results: *mut c_void) -> i32 {
     guarded(PANIC, || {
         if results.is_null() {
@@ -260,7 +260,10 @@ mod tests {
 
     #[test]
     fn no_match_and_empty_query_follow_library_semantics() {
-        let records = [("1", "One", "Artist", "Album"), ("2", "Two", "Artist", "Album")];
+        let records = [
+            ("1", "One", "Artist", "Album"),
+            ("2", "Two", "Artist", "Album"),
+        ];
         assert!(search(&records, "missing").is_empty());
         assert_eq!(search(&records, ""), ["1", "2"]);
     }
@@ -286,7 +289,10 @@ mod tests {
 
     #[test]
     fn index_lifecycle_and_ffi_inputs_are_checked() {
-        assert_eq!(airpulse_search_index_destroy(std::ptr::null_mut()), INVALID_ARGUMENT);
+        assert_eq!(
+            airpulse_search_index_destroy(std::ptr::null_mut()),
+            INVALID_ARGUMENT
+        );
         assert_eq!(
             airpulse_search_index_replace(std::ptr::null_mut(), std::ptr::null(), 0),
             INVALID_ARGUMENT
@@ -337,7 +343,10 @@ mod tests {
         assert_eq!(airpulse_search_results_count(results), 1);
         let mut id_len = 0;
         let id = airpulse_search_results_id_at(results, 0, &mut id_len);
-        assert_eq!(unsafe { str::from_utf8(slice::from_raw_parts(id, id_len)).unwrap() }, "song-1");
+        assert_eq!(
+            unsafe { str::from_utf8(slice::from_raw_parts(id, id_len)).unwrap() },
+            "song-1"
+        );
         assert_eq!(airpulse_search_results_destroy(results), OK);
         assert_eq!(airpulse_search_index_destroy(index), OK);
     }
@@ -346,7 +355,10 @@ mod tests {
     fn index_replacement_is_atomic_for_invalid_payloads() {
         let index = airpulse_search_index_create();
         let valid = encode(&[("song-1", "One", "Artist", "Album")]);
-        assert_eq!(airpulse_search_index_replace(index, valid.as_ptr(), valid.len()), OK);
+        assert_eq!(
+            airpulse_search_index_replace(index, valid.as_ptr(), valid.len()),
+            OK
+        );
         let invalid = [0, 0, 0, 0, 1];
         assert_eq!(
             airpulse_search_index_replace(index, invalid.as_ptr(), invalid.len()),

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:airpulse/domain/entities/song.dart';
 import 'package:airpulse/services/library_search_ffi.dart';
 import 'package:airpulse/services/library_search_service.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const _rustLibraryPath = String.fromEnvironment('AIRPULSE_RUST_LIBRARY');
@@ -73,20 +74,23 @@ Future<void> _benchmarkSize(int size) async {
   await ffiEngine.updateIndex(songs);
   ffiBuild.stop();
   final ffiBuildRss = ProcessInfo.currentRss - ffiBeforeIndexRss;
+  final ffiBuildWorkerMicros =
+      ffiEngine.lastIndexOperationDuration?.inMicroseconds;
+  final ffiBuildCallMicros = ffiEngine.lastFfiCallDuration?.inMicroseconds;
   final ffiUpdate = Stopwatch()..start();
   await ffiEngine.updateIndex(updatedSongs);
   ffiUpdate.stop();
+  final ffiUpdateWorkerMicros =
+      ffiEngine.lastIndexOperationDuration?.inMicroseconds;
+  final ffiUpdateCallMicros = ffiEngine.lastFfiCallDuration?.inMicroseconds;
 
-  final queryResults = <String, List<String>>{};
   for (final query in queries) {
     final dartResults = await dartEngine.searchIds(query);
     final ffiResults = await ffiEngine.searchIds(query);
     expect(ffiResults, dartResults, reason: 'query "$query" at size $size');
-    queryResults[query] = dartResults;
   }
   expect(await dartEngine.searchIds('updated marker'), [last.id]);
   expect(await ffiEngine.searchIds('updated marker'), [last.id]);
-  expect(queryResults.length, queries.length);
 
   final dartSamples = <int>[];
   final ffiSamples = <int>[];
@@ -110,11 +114,13 @@ Future<void> _benchmarkSize(int size) async {
       ffiSamples.add(totalMicros);
       ffiWorkerSamples.add(workerMicros);
       ffiCallSamples.add(ffiCallMicros);
-      ffiOverheadSamples.add((totalMicros - workerMicros).clamp(0, totalMicros));
+      ffiOverheadSamples.add(
+        (totalMicros - workerMicros).clamp(0, totalMicros),
+      );
     }
   }
 
-  print(
+  debugPrint(
     'SEARCH_BENCHMARK size=$size '
     'dartStartupUs=${dartStartup.elapsedMicroseconds} '
     'dartBuildUs=${dartBuild.elapsedMicroseconds} '
@@ -123,11 +129,11 @@ Future<void> _benchmarkSize(int size) async {
     'dartRssDeltaBytes=$dartBuildRss '
     'ffiStartupUs=${ffiStartup.elapsedMicroseconds} '
     'ffiBuildWallUs=${ffiBuild.elapsedMicroseconds} '
-    'ffiBuildWorkerUs=${ffiEngine.lastIndexOperationDuration?.inMicroseconds} '
-    'ffiBuildCallUs=${ffiEngine.lastFfiCallDuration?.inMicroseconds} '
+    'ffiBuildWorkerUs=$ffiBuildWorkerMicros '
+    'ffiBuildCallUs=$ffiBuildCallMicros '
     'ffiUpdateWallUs=${ffiUpdate.elapsedMicroseconds} '
-    'ffiUpdateWorkerUs=${ffiEngine.lastIndexOperationDuration?.inMicroseconds} '
-    'ffiUpdateCallUs=${ffiEngine.lastFfiCallDuration?.inMicroseconds} '
+    'ffiUpdateWorkerUs=$ffiUpdateWorkerMicros '
+    'ffiUpdateCallUs=$ffiUpdateCallMicros '
     'ffiSearchWallMedianUs=${_median(ffiSamples)} '
     'ffiSearchWorkerMedianUs=${_median(ffiWorkerSamples)} '
     'ffiSearchCallMedianUs=${_median(ffiCallSamples)} '

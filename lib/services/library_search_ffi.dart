@@ -50,23 +50,25 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
       },
     );
 
-    _isolate = await Isolate.spawn(
-      _librarySearchWorker,
-      <String, Object?>{
-        'replyTo': _responses.sendPort,
-        'libraryPath': libraryPath,
-      },
-      onError: _responses.sendPort,
-      onExit: _responses.sendPort,
-      errorsAreFatal: true,
-    );
     try {
+      _isolate = await Isolate.spawn(
+        _librarySearchWorker,
+        <String, Object?>{
+          'replyTo': _responses.sendPort,
+          'libraryPath': libraryPath,
+        },
+        onError: _responses.sendPort,
+        onExit: _responses.sendPort,
+        errorsAreFatal: true,
+      );
       _commands = await ready.future.timeout(const Duration(seconds: 15));
       await _request('initialize');
     } catch (_) {
       _isolate?.kill(priority: Isolate.immediate);
       _isolate = null;
       _commands = null;
+      await _responseSubscription?.cancel();
+      _responseSubscription = null;
       _responses.close();
       rethrow;
     }
@@ -75,8 +77,7 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
   @override
   Future<void> updateIndex(List<Song> songs) async {
     _ensureReady();
-    final bytes = _encodeSongs(songs);
-    await _request('update', bytes);
+    await _request('update', songs);
   }
 
   @override
@@ -121,9 +122,13 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
 
   void _handleResponse(dynamic message) {
     if (message == null) {
+      _commands = null;
+      _isolate = null;
       if (_pending.isNotEmpty) {
         _failPending(
-          const LibrarySearchFfiException('The FFI isolate exited unexpectedly.'),
+          const LibrarySearchFfiException(
+            'The FFI isolate exited unexpectedly.',
+          ),
         );
       }
       final ready = _readyCompleter;
@@ -275,7 +280,8 @@ void _librarySearchWorker(Map<String, Object?> configuration) {
           break;
         case 'update':
           final stopwatch = Stopwatch()..start();
-          bindings.replaceIndex(index!, payload! as Uint8List);
+          final songs = (payload! as List).cast<Song>();
+          bindings.replaceIndex(index!, _encodeSongs(songs));
           stopwatch.stop();
           indexMicros = stopwatch.elapsedMicroseconds;
           ffiMicros = bindings.lastFfiCallDuration?.inMicroseconds ?? 0;
@@ -334,12 +340,12 @@ class _RustSearchBindings {
   final DynamicLibrary _library;
   Duration? lastFfiCallDuration;
 
-  late final Pointer<Void> Function() _create =
-      _library.lookupFunction<Pointer<Void> Function(), Pointer<Void> Function()>(
+  late final Pointer<Void> Function() _create = _library
+      .lookupFunction<Pointer<Void> Function(), Pointer<Void> Function()>(
         'airpulse_search_index_create',
       );
-  late final int Function(Pointer<Void>) _destroy =
-      _library.lookupFunction<
+  late final int Function(Pointer<Void>) _destroy = _library
+      .lookupFunction<
         Int32 Function(Pointer<Void>),
         int Function(Pointer<Void>)
       >('airpulse_search_index_destroy');
@@ -354,44 +360,39 @@ class _RustSearchBindings {
     int,
     Pointer<Pointer<Void>>,
   )
-  _search =
-      _library.lookupFunction<
+  _search = _library
+      .lookupFunction<
         Int32 Function(
           Pointer<Void>,
           Pointer<Uint8>,
           IntPtr,
           Pointer<Pointer<Void>>,
         ),
-        int Function(
-          Pointer<Void>,
-          Pointer<Uint8>,
-          int,
-          Pointer<Pointer<Void>>,
-        )
+        int Function(Pointer<Void>, Pointer<Uint8>, int, Pointer<Pointer<Void>>)
       >('airpulse_search_index_search');
-  late final int Function(Pointer<Void>) _resultCount =
-      _library.lookupFunction<
+  late final int Function(Pointer<Void>) _resultCount = _library
+      .lookupFunction<
         IntPtr Function(Pointer<Void>),
         int Function(Pointer<Void>)
       >('airpulse_search_results_count');
   late final Pointer<Uint8> Function(Pointer<Void>, int, Pointer<IntPtr>)
-  _resultIdAt =
-      _library.lookupFunction<
+  _resultIdAt = _library
+      .lookupFunction<
         Pointer<Uint8> Function(Pointer<Void>, IntPtr, Pointer<IntPtr>),
         Pointer<Uint8> Function(Pointer<Void>, int, Pointer<IntPtr>)
       >('airpulse_search_results_id_at');
-  late final int Function(Pointer<Void>) _destroyResults =
-      _library.lookupFunction<
+  late final int Function(Pointer<Void>) _destroyResults = _library
+      .lookupFunction<
         Int32 Function(Pointer<Void>),
         int Function(Pointer<Void>)
       >('airpulse_search_results_destroy');
-  late final Pointer<Void> Function(int) _malloc =
-      DynamicLibrary.process().lookupFunction<
+  late final Pointer<Void> Function(int) _malloc = DynamicLibrary.process()
+      .lookupFunction<
         Pointer<Void> Function(IntPtr),
         Pointer<Void> Function(int)
       >('malloc');
-  late final void Function(Pointer<Void>) _free =
-      DynamicLibrary.process().lookupFunction<
+  late final void Function(Pointer<Void>) _free = DynamicLibrary.process()
+      .lookupFunction<
         Void Function(Pointer<Void>),
         void Function(Pointer<Void>)
       >('free');
@@ -448,9 +449,16 @@ class _RustSearchBindings {
       lastFfiCallDuration = stopwatch.elapsed;
       if (status != 0) _throwStatus('search', status);
       results = resultPointerPointer.cast<Pointer<Void>>().value;
+      if (results == nullptr) {
+        throw const LibrarySearchFfiException(
+          'Rust returned a null result handle.',
+        );
+      }
       final count = _resultCount(results);
       if (count < 0 || count > 1000000) {
-        throw const LibrarySearchFfiException('Rust returned an invalid count.');
+        throw const LibrarySearchFfiException(
+          'Rust returned an invalid count.',
+        );
       }
       final ids = <String>[];
       for (var position = 0; position < count; position++) {
@@ -462,9 +470,7 @@ class _RustSearchBindings {
             idLength.cast<IntPtr>(),
           );
           final length = idLength.cast<IntPtr>().value;
-          if (idPointer == nullptr ||
-              length < 0 ||
-              length > 16 * 1024 * 1024) {
+          if (idPointer == nullptr || length < 0 || length > 16 * 1024 * 1024) {
             throw const LibrarySearchFfiException(
               'Rust returned an invalid ID.',
             );
