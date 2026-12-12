@@ -96,6 +96,7 @@ Future<void> _benchmarkSize(int size) async {
   final ffiSamples = <int>[];
   final ffiWorkerSamples = <int>[];
   final ffiCallSamples = <int>[];
+  final ffiMarshalSamples = <int>[];
   final ffiOverheadSamples = <int>[];
   for (var sample = 0; sample < 30; sample++) {
     for (final query in queries) {
@@ -114,6 +115,9 @@ Future<void> _benchmarkSize(int size) async {
       ffiSamples.add(totalMicros);
       ffiWorkerSamples.add(workerMicros);
       ffiCallSamples.add(ffiCallMicros);
+      ffiMarshalSamples.add(
+        (workerMicros - ffiCallMicros).clamp(0, workerMicros),
+      );
       ffiOverheadSamples.add(
         (totalMicros - workerMicros).clamp(0, totalMicros),
       );
@@ -137,6 +141,7 @@ Future<void> _benchmarkSize(int size) async {
     'ffiSearchWallMedianUs=${_median(ffiSamples)} '
     'ffiSearchWorkerMedianUs=${_median(ffiWorkerSamples)} '
     'ffiSearchCallMedianUs=${_median(ffiCallSamples)} '
+    'ffiMarshalMedianUs=${_median(ffiMarshalSamples)} '
     'isolateAndTransferMedianUs=${_median(ffiOverheadSamples)} '
     'ffiRssDeltaBytes=$ffiBuildRss',
   );

@@ -56,6 +56,5 @@ build_target "arm64-v8a" "aarch64-linux-android" \
   "aarch64-linux-android${api_level}-clang"
 build_target "armeabi-v7a" "armv7-linux-androideabi" \
   "armv7a-linux-androideabi${api_level}-clang"
-build_target "x86" "i686-linux-android" "i686-linux-android${api_level}-clang"
 build_target "x86_64" "x86_64-linux-android" \
   "x86_64-linux-android${api_level}-clang"
