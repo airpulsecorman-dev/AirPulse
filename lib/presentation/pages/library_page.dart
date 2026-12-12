@@ -406,7 +406,7 @@ class _SongsListState extends State<_SongsList> {
               Navigator.pop(context);
               try {
                 final result = await widget.onDeleteSongs(ids);
-                if (!mounted) return;
+                if (!mounted || !context.mounted) return;
                 setState(() => _selected.removeAll(result.deletedSongIds));
                 if (result.status != SongDeletionStatus.completed) {
                   final message =
@@ -422,12 +422,12 @@ class _SongsListState extends State<_SongsList> {
                           'No se pudo confirmar el borrado.',
                         SongDeletionStatus.completed => '',
                       };
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text(message)),
-                  );
+                  ScaffoldMessenger.of(
+                    context,
+                  ).showSnackBar(SnackBar(content: Text(message)));
                 }
               } catch (error) {
-                if (!mounted) return;
+                if (!mounted || !context.mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(content: Text('Error al borrar canciones: $error')),
                 );
