@@ -5,6 +5,8 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 import '../domain/entities/song.dart';
 import 'library_search_service.dart';
 
@@ -46,8 +48,10 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
   @override
   Duration? get lastFfiCallDuration => _lastFfiCallDuration;
 
+  @visibleForTesting
   int? get ownerIdForTesting => _ownerId;
 
+  @visibleForTesting
   Future<void> terminateWorkerUnexpectedlyForTesting() async {
     final isolate = _isolate;
     if (isolate == null) return;
@@ -83,7 +87,13 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
     );
 
     try {
-      _cleanupBindings = _RustSearchBindings.open(libraryPath);
+      try {
+        _cleanupBindings = _RustSearchBindings.open(libraryPath);
+      } catch (error) {
+        throw LibrarySearchFfiException(
+          'Could not open the Rust search library: $error',
+        );
+      }
       _isolate = await Isolate.spawn(
         _librarySearchWorker,
         <String, Object?>{

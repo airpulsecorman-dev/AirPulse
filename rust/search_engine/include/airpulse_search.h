@@ -6,7 +6,8 @@
 
 /*
  * Handles are monotonically allocated integer tokens. Zero is invalid.
- * Callback pointers are invoked synchronously and never retained.
+ * Callback pointers are invoked synchronously, never retained, and must not
+ * re-enter this library.
  */
 typedef uint64_t AirpulseSearchIndex;
 typedef uint64_t AirpulseSearchResults;

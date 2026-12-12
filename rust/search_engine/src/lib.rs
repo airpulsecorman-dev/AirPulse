@@ -273,13 +273,6 @@ fn copy_input(len: usize, callback: Option<CopyIntoBuffer>) -> Result<Vec<u8>, i
     Ok(bytes)
 }
 
-fn checked_slice(data: &[u8], len: usize, max_len: usize) -> Result<&[u8], i32> {
-    if len > max_len || len != data.len() {
-        return Err(INVALID_ARGUMENT);
-    }
-    Ok(data)
-}
-
 fn take_u32(bytes: &[u8], offset: &mut usize) -> Result<usize, i32> {
     let end = offset.checked_add(4).ok_or(MALFORMED_INPUT)?;
     let field = bytes.get(*offset..end).ok_or(MALFORMED_INPUT)?;
@@ -416,11 +409,7 @@ pub extern "C" fn airpulse_search_index_replace(
             Ok(bytes) => bytes,
             Err(error) => return error,
         };
-        let bytes = match checked_slice(&bytes, data_len, MAX_INDEX_BYTES) {
-            Ok(bytes) => bytes,
-            Err(error) => return error,
-        };
-        let records = match parse_records(bytes) {
+        let records = match parse_records(&bytes) {
             Ok(records) => records,
             Err(error) => return error,
         };
@@ -453,11 +442,7 @@ pub extern "C" fn airpulse_search_index_search(
             Ok(bytes) => bytes,
             Err(error) => return error,
         };
-        let query_bytes = match checked_slice(&query_bytes, query_len, MAX_QUERY_BYTES) {
-            Ok(bytes) => bytes,
-            Err(error) => return error,
-        };
-        let query = match str::from_utf8(query_bytes) {
+        let query = match str::from_utf8(&query_bytes) {
             Ok(query) => query.to_lowercase(),
             Err(_) => return INVALID_UTF8,
         };

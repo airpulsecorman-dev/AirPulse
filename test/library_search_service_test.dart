@@ -389,13 +389,21 @@ void main() {
       await engine.updateIndex([_song('one', title: 'Searchable')]);
       final ownerId = engine.ownerIdForTesting!;
 
-      await engine.terminateWorkerUnexpectedlyForTesting();
-
       final library = DynamicLibrary.open(_rustLibraryPath);
       final createForOwner = library
           .lookupFunction<Uint64 Function(Uint64), int Function(int)>(
             'airpulse_search_index_create_for_owner',
           );
+      final destroyIndex = library
+          .lookupFunction<Int32 Function(Uint64), int Function(int)>(
+            'airpulse_search_index_destroy',
+          );
+      final probeIndex = createForOwner(ownerId);
+      expect(probeIndex, isNot(0));
+      expect(destroyIndex(probeIndex), 0);
+
+      await engine.terminateWorkerUnexpectedlyForTesting();
+
       expect(createForOwner(ownerId), 0);
       await engine.close();
     },
