@@ -94,18 +94,24 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
           'Could not open the Rust search library: $error',
         );
       }
+      _ownerId = _cleanupBindings!.createOwner();
       _isolate = await Isolate.spawn(
         _librarySearchWorker,
         <String, Object?>{
           'replyTo': _responses.sendPort,
           'libraryPath': libraryPath,
+          'ownerId': _ownerId,
         },
         onError: _responses.sendPort,
         onExit: _responses.sendPort,
         errorsAreFatal: true,
       );
       if (_closed) {
-        _isolate?.kill(priority: Isolate.immediate);
+        final isolate = _isolate;
+        if (isolate != null) {
+          isolate.kill(priority: Isolate.immediate);
+          await _isolateExitCompleter!.future;
+        }
         _isolate = null;
         throw const LibrarySearchFfiException('The FFI engine was closed.');
       }
@@ -117,6 +123,8 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
       if (isolate != null) {
         isolate.kill(priority: Isolate.immediate);
         await _isolateExitCompleter!.future;
+      } else if (_ownerId != null) {
+        _destroyNativeOwnerResources();
       }
       _isolate = null;
       _commands = null;
@@ -210,13 +218,6 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
         if (exited != null && !exited.isCompleted) exited.complete();
         _closeResponses();
       }
-      return;
-    }
-    if (message is List &&
-        message.length == 2 &&
-        message[0] == 'owner' &&
-        message[1] is int) {
-      _ownerId = message[1] as int;
       return;
     }
     if (message is SendPort) {
@@ -358,8 +359,7 @@ void _librarySearchWorker(Map<String, Object?> configuration) {
   final bindings = _RustSearchBindings.open(
     configuration['libraryPath'] as String?,
   );
-  final ownerId = bindings.createOwner();
-  replyTo.send(<Object?>['owner', ownerId]);
+  final ownerId = configuration['ownerId']! as int;
   int? index;
   commands.listen((message) {
     if (message is! List || message.length != 3) return;

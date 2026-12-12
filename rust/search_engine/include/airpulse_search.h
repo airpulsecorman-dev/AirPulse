@@ -6,9 +6,11 @@
 
 /*
  * Handles are monotonically allocated integer tokens. Zero is invalid.
- * Copy callbacks run synchronously, are never retained, and must not re-enter
- * this library. Input callbacks must initialize the full destination; output
- * data is borrowed only for the duration of its callback.
+ * Callbacks run synchronously, are never retained, and must not re-enter this
+ * library. Owner destruction attempted from an active callback for that owner
+ * is rejected with AIRPULSE_SEARCH_INVALID_ARGUMENT. Input callbacks must
+ * initialize the full destination; output data is borrowed only for the
+ * duration of its callback.
  */
 typedef uint64_t AirpulseSearchIndex;
 typedef uint64_t AirpulseSearchResults;

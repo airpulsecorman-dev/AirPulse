@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::str;
@@ -17,6 +18,32 @@ const MAX_RECORDS: usize = 1_000_000;
 static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_RESOURCE_ID: AtomicU64 = AtomicU64::new(1);
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+
+thread_local! {
+    static ACTIVE_CALLBACK_OWNERS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+struct CallbackScope(u64);
+
+impl CallbackScope {
+    fn enter(owner_id: u64) -> Self {
+        ACTIVE_CALLBACK_OWNERS.with(|owners| owners.borrow_mut().push(owner_id));
+        Self(owner_id)
+    }
+}
+
+impl Drop for CallbackScope {
+    fn drop(&mut self) {
+        ACTIVE_CALLBACK_OWNERS.with(|owners| {
+            let popped = owners.borrow_mut().pop();
+            debug_assert_eq!(popped, Some(self.0));
+        });
+    }
+}
+
+fn callback_is_active_for(owner_id: u64) -> bool {
+    ACTIVE_CALLBACK_OWNERS.with(|owners| owners.borrow().contains(&owner_id))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResourceKind {
@@ -262,11 +289,16 @@ fn create_index_for_owner(owner_id: u64) -> u64 {
     .unwrap_or(0)
 }
 
-fn copy_input(len: usize, callback: Option<CopyIntoBuffer>) -> Result<Vec<u8>, i32> {
+fn copy_input(
+    len: usize,
+    owner_id: u64,
+    callback: Option<CopyIntoBuffer>,
+) -> Result<Vec<u8>, i32> {
     let Some(callback) = callback else {
         return Err(INVALID_ARGUMENT);
     };
     let mut bytes = vec![0; len];
+    let _callback_scope = CallbackScope::enter(owner_id);
     if unsafe { callback(bytes.as_mut_ptr(), len) } != OK {
         return Err(CALLBACK_FAILED);
     }
@@ -347,6 +379,9 @@ pub extern "C" fn airpulse_search_index_create_for_owner(owner_id: u64) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn airpulse_search_owner_destroy(owner_id: u64) -> i32 {
     guarded(PANIC, || {
+        if callback_is_active_for(owner_id) {
+            return INVALID_ARGUMENT;
+        }
         let owner = {
             let mut registry = registry()
                 .lock()
@@ -405,7 +440,7 @@ pub extern "C" fn airpulse_search_index_replace(
         if data_len > MAX_INDEX_BYTES {
             return INVALID_ARGUMENT;
         }
-        let bytes = match copy_input(data_len, copy_data) {
+        let bytes = match copy_input(data_len, lease.resource.owner_id, copy_data) {
             Ok(bytes) => bytes,
             Err(error) => return error,
         };
@@ -438,7 +473,7 @@ pub extern "C" fn airpulse_search_index_search(
         if query_len > MAX_QUERY_BYTES {
             return INVALID_ARGUMENT;
         }
-        let query_bytes = match copy_input(query_len, copy_query) {
+        let query_bytes = match copy_input(query_len, lease.resource.owner_id, copy_query) {
             Ok(bytes) => bytes,
             Err(error) => return error,
         };
@@ -468,11 +503,12 @@ pub extern "C" fn airpulse_search_index_search(
         let Some(handle) = next_id(&NEXT_RESOURCE_ID) else {
             return PANIC;
         };
+        let owner_id = lease.resource.owner_id;
+        let _callback_scope = CallbackScope::enter(owner_id);
         if unsafe { return_results(handle) } != OK {
             return CALLBACK_FAILED;
         }
         let owner = lease.resource.owner.clone();
-        let owner_id = lease.resource.owner_id;
         let resource = Arc::new(RegisteredResource {
             owner_id,
             kind: ResourceKind::Results,
@@ -532,6 +568,7 @@ pub extern "C" fn airpulse_search_results_id_copy(
         } else {
             id.as_ptr()
         };
+        let _callback_scope = CallbackScope::enter(lease.resource.owner_id);
         if unsafe { copy_id(pointer, id.len()) } != OK {
             return CALLBACK_FAILED;
         }
@@ -563,6 +600,8 @@ mod tests {
         static TEST_INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         static TEST_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         static TEST_HANDLE: Cell<u64> = const { Cell::new(0) };
+        static TEST_REENTRANT_OWNER: Cell<u64> = const { Cell::new(0) };
+        static TEST_REENTRANT_DESTROY_STATUS: Cell<i32> = const { Cell::new(PANIC) };
         static TEST_BLOCK: RefCell<Option<(Arc<Barrier>, Arc<Barrier>)>> = const { RefCell::new(None) };
     }
 
@@ -611,6 +650,13 @@ mod tests {
     unsafe extern "C" fn store_test_handle(handle: u64) -> i32 {
         TEST_HANDLE.with(|stored| stored.set(handle));
         OK
+    }
+
+    unsafe extern "C" fn destroy_owner_and_store_test_handle(handle: u64) -> i32 {
+        let owner_id = TEST_REENTRANT_OWNER.with(Cell::get);
+        let status = airpulse_search_owner_destroy(owner_id);
+        TEST_REENTRANT_DESTROY_STATUS.with(|stored| stored.set(status));
+        unsafe { store_test_handle(handle) }
     }
 
     fn set_input(input: Vec<u8>) {
@@ -981,6 +1027,34 @@ mod tests {
         assert_eq!(replace_thread.join().unwrap(), OK);
         assert_eq!(completion.recv().unwrap(), OK);
         destroy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn reentrant_owner_destroy_from_callback_is_rejected() {
+        let owner = airpulse_search_owner_create();
+        let index = create_populated_index(owner);
+        set_input(b"blue".to_vec());
+        TEST_HANDLE.with(|handle| handle.set(0));
+        TEST_REENTRANT_OWNER.with(|stored| stored.set(owner));
+        TEST_REENTRANT_DESTROY_STATUS.with(|stored| stored.set(PANIC));
+
+        assert_eq!(
+            airpulse_search_index_search(
+                index,
+                4,
+                Some(copy_test_input),
+                Some(destroy_owner_and_store_test_handle),
+            ),
+            OK
+        );
+        assert_eq!(
+            TEST_REENTRANT_DESTROY_STATUS.with(Cell::get),
+            INVALID_ARGUMENT
+        );
+        let results = TEST_HANDLE.with(Cell::get);
+        assert_ne!(results, 0);
+        assert_eq!(airpulse_search_results_destroy(results), OK);
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
     }
 
     #[test]
