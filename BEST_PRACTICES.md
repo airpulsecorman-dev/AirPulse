@@ -4,7 +4,8 @@
 
 ### 1. **Arquitectura Limpia Optimizada**
 
-```
+```python
+
 lib/
 ├── core/                           # Core business logic
 │   ├── services/                   
@@ -51,26 +52,31 @@ lib/
 ## 🎯 PATRONES DE DISEÑO APLICADOS
 
 ### 1. **Repository Pattern**
+
 ✅ Separa lógica de datos de la lógica de negocio  
 ✅ Facilita testing y mocking  
 ✅ Permite cambiar sources sin afectar domain
 
 ### 2. **Observer Pattern (Granular)**
+
 ✅ Notificaciones específicas por tipo de dato  
 ✅ Evita rebuilds innecesarios  
 ✅ Mejor control de UI updates
 
 ### 3. **Lazy Loading Pattern**
+
 ✅ Carga datos solo cuando se necesitan  
 ✅ Reduce memoria y tiempo de carga inicial  
 ✅ Mejora experiencia de usuario
 
 ### 4. **Cache Pattern (LRU)**
+
 ✅ Evita re-cómputo de datos pesados  
 ✅ Estrategia de eviction inteligente  
 ✅ Persistencia para mejor UX
 
 ### 5. **Isolate Pool Pattern**
+
 ✅ Reutiliza isolates en lugar de crear/destruir  
 ✅ Load balancing automático  
 ✅ Better resource management
@@ -360,6 +366,7 @@ print('Metadata Cache: ${await metadataCache.getStats()}');
 ## 🎓 RECURSOS ADICIONALES
 
 ### **Flutter Performance Best Practices**
+
 - Use `const` constructors when possible
 - Implement `==` and `hashCode` for value objects
 - Use `ListView.builder` instead of `ListView`
@@ -367,12 +374,14 @@ print('Metadata Cache: ${await metadataCache.getStats()}');
 - Use `AnimatedBuilder` instead of `setState` for animations
 
 ### **Dart Isolates**
+
 - Use compute() for simple tasks
 - Use IsolatesManager for complex workflows
 - Never block the main isolate
 - Use SendPort/ReceivePort for communication
 
 ### **Memory Management**
+
 - Implement LRU cache for images
 - Use WeakReference when appropriate
 - Dispose controllers and streams
