@@ -77,26 +77,36 @@ class LibraryLocalSource {
     for (final path in candidates) {
       final dir = Directory(path);
       final exists = await dir.exists();
-      log('[AirPulse] Carpeta $path existe: $exists');
+      if (AirPulsePerformanceMetrics.isEnabled) {
+        log('[AirPulse] Carpeta $path existe: $exists');
+      }
       if (exists) searchDirs.add(dir);
     }
 
     // También buscar en carpetas de Documents/app si hay algo
     try {
       final appDocs = await getApplicationDocumentsDirectory();
-      log('[AirPulse] App docs: ${appDocs.path}');
+      if (AirPulsePerformanceMetrics.isEnabled) {
+        log('[AirPulse] App docs: ${appDocs.path}');
+      }
       if (await appDocs.exists()) searchDirs.add(appDocs);
     } catch (e) {
-      log('[AirPulse] Error obteniendo appDocs: $e');
+      if (AirPulsePerformanceMetrics.isEnabled) {
+        log('[AirPulse] Error obteniendo appDocs: $e');
+      }
     }
 
     final songs = <Song>[];
     for (final dir in searchDirs) {
-      final before = songs.length;
+      final before = AirPulsePerformanceMetrics.isEnabled ? songs.length : null;
       await _scanDirectory(dir, songs);
-      log('[AirPulse] ${songs.length - before} canciones en ${dir.path}');
+      if (before != null) {
+        log('[AirPulse] ${songs.length - before} canciones en ${dir.path}');
+      }
     }
-    log('[AirPulse] Total canciones encontradas: ${songs.length}');
+    if (AirPulsePerformanceMetrics.isEnabled) {
+      log('[AirPulse] Total canciones encontradas: ${songs.length}');
+    }
     return songs;
   }
 

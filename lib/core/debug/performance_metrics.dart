@@ -13,7 +13,10 @@ class AirPulsePerformanceMetrics {
     return defaultTargetPlatform.name;
   }
 
-  static Stopwatch stopwatch() => Stopwatch()..start();
+  static Stopwatch? stopwatch() {
+    if (!isEnabled) return null;
+    return Stopwatch()..start();
+  }
 
   static void beginArtworkQuery() {
     if (!isEnabled) return;
