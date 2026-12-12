@@ -31,11 +31,13 @@ class _RecordingEngine extends LibrarySearchEngine {
   int initializeCount = 0;
   int closeCount = 0;
   int updateCount = 0;
+  int searchCount = 0;
   bool failInitialize = false;
   bool failUpdate = false;
   bool failSearch = false;
   List<Song> indexedSongs = const [];
   final List<String> searchedQueries = [];
+  final Map<String, Completer<List<String>>> pendingSearches = {};
   Completer<void>? nextSearch;
 
   @override
@@ -53,9 +55,14 @@ class _RecordingEngine extends LibrarySearchEngine {
 
   @override
   Future<List<String>> searchIds(String query) async {
+    searchCount++;
     searchedQueries.add(query);
-    nextSearch?.complete();
+    if (nextSearch != null && !nextSearch!.isCompleted) {
+      nextSearch!.complete();
+    }
     if (failSearch) throw StateError('injected search failure');
+    final pendingSearch = pendingSearches.remove(query);
+    if (pendingSearch != null) return pendingSearch.future;
     final normalizedQuery = query.toLowerCase();
     return indexedSongs
         .where(
@@ -97,6 +104,16 @@ class _TestLibraryService extends LibraryService {
 
   @override
   Future<void> deleteSongsFromDevice(List<Song> songs) async {}
+}
+
+Future<void> _waitFor(bool Function() condition) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 2));
+  while (!condition()) {
+    if (DateTime.now().isAfter(deadline)) {
+      throw TimeoutException('Condition was not met before the deadline.');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 1));
+  }
 }
 
 void main() {
@@ -203,6 +220,9 @@ void main() {
       );
       await searchFallback.updateIndex(songs);
       expect(await searchFallback.searchIds('album'), ['one']);
+      expect(await searchFallback.searchIds('fallback'), ['one']);
+      expect(failingSearch.initializeCount, 1);
+      expect(failingSearch.searchedQueries, ['album']);
       await searchFallback.close();
     });
 
@@ -246,15 +266,15 @@ void main() {
       );
 
       await provider.loadLibrary();
-      await searchService.updateIndex(songs);
+      await _waitFor(() => engine.updateCount > 0);
       expect(engine.indexedSongs, songs);
 
       final searchCompleted = Completer<void>();
       engine.nextSearch = searchCompleted;
       provider.setSearchQuery('CAFÉ');
-      expect(provider.songs, [songs[0], songs[1]]);
+      expect(provider.songs, isEmpty);
       await searchCompleted.future.timeout(const Duration(seconds: 2));
-      await Future<void>.delayed(Duration.zero);
+      await _waitFor(() => provider.songs.length == 2);
       expect(provider.songs, [songs[0], songs[1]]);
 
       provider.setSearchQuery('');
@@ -274,23 +294,174 @@ void main() {
       final provider = LibraryProvider(library, searchService: searchService);
 
       await provider.loadLibrary();
-      await searchService.updateIndex(provider.songs);
+      await _waitFor(() => engine.updateCount > 0);
       expect(engine.indexedSongs, [oldSong]);
 
       final newSong = _song('new', title: 'New Library');
       library.songs = [newSong];
       await provider.loadLibrary();
-      await searchService.updateIndex(provider.songs);
+      await _waitFor(() => engine.updateCount >= 2);
       expect(engine.indexedSongs, [newSong]);
 
       await provider.deleteSongs([newSong.id]);
-      await searchService.updateIndex(provider.songs);
+      await _waitFor(() => engine.updateCount >= 3);
       expect(engine.indexedSongs, isEmpty);
 
       provider.dispose();
       await Future<void>.delayed(Duration.zero);
     },
   );
+
+  test(
+    'LibraryProvider uses native IDs, preserves order, and skips Dart search',
+    () async {
+      final songs = [
+        _song('title', title: 'CAFÉ Blue'),
+        _song('artist', artist: 'Álvaro Blue'),
+        _song('album', album: '東京 Blue'),
+        _song('last', title: 'Blue Sky'),
+      ];
+      final native = _RecordingEngine();
+      final fallback = _RecordingEngine();
+      final provider = LibraryProvider(
+        _TestLibraryService(songs),
+        searchService: LibrarySearchService(
+          nativeEngine: native,
+          fallbackEngine: fallback,
+        ),
+      );
+      await provider.loadLibrary();
+      await _waitFor(() => native.updateCount > 0);
+      var notifications = 0;
+      provider.addListener(() => notifications++);
+
+      for (final (query, expected) in [
+        ('café', songs[0]),
+        ('álvaro', songs[1]),
+        ('東京', songs[2]),
+        ('blue', songs[0]),
+      ]) {
+        final notificationsBeforeSearch = notifications;
+        provider.setSearchQuery(query);
+        await _waitFor(() => provider.songs.isNotEmpty);
+        expect(provider.songs.first, same(expected), reason: query);
+        expect(notifications, greaterThan(notificationsBeforeSearch + 1));
+      }
+
+      provider.setSearchQuery('blue');
+      await _waitFor(() => provider.songs.length == 4);
+      expect(provider.songs, songs);
+      expect(
+        native.searchedQueries,
+        containsAll(['café', 'álvaro', '東京', 'blue']),
+      );
+      expect(fallback.searchedQueries, isEmpty);
+      provider.setSearchQuery('');
+      expect(provider.songs, same(songs));
+      provider.dispose();
+      await Future<void>.delayed(Duration.zero);
+    },
+  );
+
+  test('LibraryProvider debounces rapid queries to the latest query', () async {
+    final songs = [
+      _song('first', title: 'First'),
+      _song('second', title: 'Second'),
+      _song('third', title: 'Third'),
+    ];
+    final engine = _RecordingEngine();
+    final provider = LibraryProvider(
+      _TestLibraryService(songs),
+      searchService: LibrarySearchService(nativeEngine: engine),
+    );
+    await provider.loadLibrary();
+    await _waitFor(() => engine.updateCount > 0);
+
+    provider
+      ..setSearchQuery('fir')
+      ..setSearchQuery('seco')
+      ..setSearchQuery('third');
+    await _waitFor(() => provider.songs.length == 1);
+
+    expect(provider.songs, [songs[2]]);
+    expect(engine.searchedQueries, ['third']);
+    provider.dispose();
+    await Future<void>.delayed(Duration.zero);
+  });
+
+  test('LibraryProvider ignores an obsolete response', () async {
+    final songs = [
+      _song('old', title: 'Old result'),
+      _song('new', title: 'New result'),
+    ];
+    final engine = _RecordingEngine();
+    final oldSearch = Completer<List<String>>();
+    final newSearch = Completer<List<String>>();
+    engine.pendingSearches.addAll({'old': oldSearch, 'new': newSearch});
+    final provider = LibraryProvider(
+      _TestLibraryService(songs),
+      searchService: LibrarySearchService(nativeEngine: engine),
+    );
+    await provider.loadLibrary();
+    await _waitFor(() => engine.updateCount > 0);
+
+    provider.setSearchQuery('old');
+    await _waitFor(() => engine.searchedQueries.contains('old'));
+    provider.setSearchQuery('new');
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    oldSearch.complete(['old']);
+    await _waitFor(() => engine.searchedQueries.contains('new'));
+    expect(provider.songs, isEmpty);
+    newSearch.complete(['new']);
+    await _waitFor(() => provider.songs.length == 1);
+
+    expect(provider.songs, [songs[1]]);
+    provider.dispose();
+    await Future<void>.delayed(Duration.zero);
+  });
+
+  test(
+    'LibraryProvider preserves duplicate IDs and original Song objects',
+    () async {
+      final nonmatch = _song('duplicate', title: 'Other');
+      final firstMatch = _song('duplicate', title: 'Marker one');
+      final secondMatch = _song('duplicate', artist: 'Marker two');
+      final songs = [nonmatch, firstMatch, secondMatch];
+      final engine = _RecordingEngine();
+      final provider = LibraryProvider(
+        _TestLibraryService(songs),
+        searchService: LibrarySearchService(nativeEngine: engine),
+      );
+      await provider.loadLibrary();
+      await _waitFor(() => engine.updateCount > 0);
+
+      provider.setSearchQuery('marker');
+      await _waitFor(() => provider.songs.length == 2);
+
+      expect(identical(provider.songs[0], firstMatch), isTrue);
+      expect(identical(provider.songs[1], secondMatch), isTrue);
+      provider.dispose();
+      await Future<void>.delayed(Duration.zero);
+    },
+  );
+
+  test('LibraryProvider does not notify listeners after dispose', () async {
+    final engine = _RecordingEngine();
+    final provider = LibraryProvider(
+      _TestLibraryService([_song('one', title: 'One')]),
+      searchService: LibrarySearchService(nativeEngine: engine),
+    );
+    var notifications = 0;
+    provider.addListener(() => notifications++);
+
+    provider.setSearchQuery('one');
+    final notificationsAtDispose = notifications;
+    provider.dispose();
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+
+    expect(notifications, notificationsAtDispose);
+    expect(engine.searchedQueries, isEmpty);
+  });
 
   test(
     'reports an initialization error if the worker exits before ready',
@@ -335,6 +506,37 @@ void main() {
       expect(await engine.searchIds('東京'), ['second']);
       expect(await engine.searchIds('missing'), isEmpty);
       expect(await engine.searchIds(''), ['first', 'second']);
+    },
+    skip: _rustLibraryPath.isEmpty
+        ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'
+        : false,
+  );
+
+  test(
+    'LibraryProvider uses Rust FFI results and rebuilds original Songs',
+    () async {
+      final songs = [
+        _song('first', title: 'Café Song'),
+        _song('second', artist: 'Álvaro'),
+        _song('third', album: '東京 Nights'),
+      ];
+      final fallback = _RecordingEngine();
+      final provider = LibraryProvider(
+        _TestLibraryService(songs),
+        searchService: LibrarySearchService(
+          nativeEngine: FfiLibrarySearchEngine(libraryPath: _rustLibraryPath),
+          fallbackEngine: fallback,
+        ),
+      );
+      addTearDown(provider.dispose);
+      await provider.loadLibrary();
+      provider.setSearchQuery('東京');
+      await _waitFor(() => provider.songs.length == 1);
+
+      expect(identical(provider.songs.single, songs[2]), isTrue);
+      expect(fallback.searchedQueries, isEmpty);
+      provider.setSearchQuery('');
+      expect(provider.songs, same(songs));
     },
     skip: _rustLibraryPath.isEmpty
         ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'

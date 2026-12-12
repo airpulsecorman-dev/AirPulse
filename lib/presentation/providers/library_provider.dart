@@ -15,6 +15,7 @@ class LibraryProvider extends ChangeNotifier {
   final LibrarySearchService _searchService;
 
   List<Song> _songs = [];
+  Map<String, List<Song>> _songsById = const {};
   List<Song> _searchResults = const [];
   List<Album> _albums = [];
   List<Artist> _artists = [];
@@ -29,6 +30,11 @@ class LibraryProvider extends ChangeNotifier {
   bool _hasSuccessfulLoad = false;
   int _loadGeneration = 0;
   int _searchRevision = 0;
+  Timer? _searchDebounce;
+  String? _pendingSearchQuery;
+  int? _pendingSearchRevision;
+  bool _pendingSearchReady = false;
+  bool _searchInFlight = false;
   String? _error;
   String _searchQuery = '';
 
@@ -143,6 +149,7 @@ class LibraryProvider extends ChangeNotifier {
         }
         if (_disposed || generation != _loadGeneration) break;
         _songs = songs;
+        _rebuildSongLookup();
         _refreshSearchResults();
         _scheduleSearchIndexUpdate();
         final albumsStopwatch = AirPulsePerformanceMetrics.isEnabled
@@ -238,17 +245,26 @@ class LibraryProvider extends ChangeNotifier {
         ? AirPulsePerformanceMetrics.stopwatch()
         : null;
     _searchQuery = query;
-    _refreshSearchResults();
     final revision = ++_searchRevision;
+    _searchDebounce?.cancel();
+    _searchDebounce = null;
+    _pendingSearchQuery = null;
+    _pendingSearchRevision = null;
+    _pendingSearchReady = false;
+    if (query.isEmpty) {
+      _searchResults = _songs;
+    } else {
+      _searchResults = const [];
+      _queueNativeSearch(query, revision);
+    }
     if (AirPulsePerformanceMetrics.isEnabled) {
       AirPulsePerformanceMetrics.log(
-        'library_search_filter',
+        'library_search_request',
         stopwatch: stopwatch,
         status: 'success',
       );
     }
     notifyListeners();
-    if (query.isNotEmpty) _runNativeSearch(query, revision);
   }
 
   Future<void> createPlaylist(String name) async {
@@ -288,6 +304,7 @@ class LibraryProvider extends ChangeNotifier {
     }).toList();
 
     _songs = [..._songs, ...newSongs];
+    _rebuildSongLookup();
     _refreshSearchResults();
     _scheduleSearchIndexUpdate();
     notifyListeners();
@@ -306,6 +323,7 @@ class LibraryProvider extends ChangeNotifier {
     await _libraryService.deleteSongsFromDevice(toDelete);
     if (_disposed) return;
     _songs = _songs.where((s) => !idSet.contains(s.id)).toList();
+    _rebuildSongLookup();
     _refreshSearchResults();
     _scheduleSearchIndexUpdate();
     notifyListeners();
@@ -326,84 +344,131 @@ class LibraryProvider extends ChangeNotifier {
   }
 
   void _refreshSearchResults() {
-    _searchResults = _filterSongs(_songs, _searchQuery);
+    _searchResults = _searchQuery.isEmpty ? _songs : const [];
   }
 
   void _scheduleSearchIndexUpdate() {
     final revision = ++_searchRevision;
+    _searchDebounce?.cancel();
+    _searchDebounce = null;
+    _pendingSearchQuery = null;
+    _pendingSearchRevision = null;
+    _pendingSearchReady = false;
+    final songs = List<Song>.of(_songs, growable: false);
     unawaited(
       _searchService
-          .updateIndex(_songs)
+          .updateIndex(songs)
           .then((_) {
             if (!_disposed &&
                 _searchQuery.isNotEmpty &&
                 revision == _searchRevision) {
-              _runNativeSearch(_searchQuery, revision);
+              _queueNativeSearch(_searchQuery, revision);
             }
           })
           .catchError((Object error, StackTrace stackTrace) {
             _reportSearchFailure('update index', error, stackTrace);
+            if (!_disposed &&
+                _searchQuery.isNotEmpty &&
+                revision == _searchRevision) {
+              _queueNativeSearch(_searchQuery, revision);
+            }
           }),
     );
   }
 
-  void _runNativeSearch(String query, int revision) {
-    unawaited(
-      _searchService
-          .searchIds(query)
-          .then((ids) {
-            if (_disposed ||
-                revision != _searchRevision ||
-                query != _searchQuery) {
-              return;
-            }
-            final idCounts = <String, int>{};
-            for (final song in _songs) {
-              idCounts.update(song.id, (count) => count + 1, ifAbsent: () => 1);
-            }
-            if (idCounts.values.any((count) => count > 1)) return;
+  void _queueNativeSearch(String query, int revision) {
+    _searchDebounce?.cancel();
+    _pendingSearchQuery = query;
+    _pendingSearchRevision = revision;
+    _pendingSearchReady = false;
+    _searchDebounce = Timer(const Duration(milliseconds: 40), () {
+      _searchDebounce = null;
+      _pendingSearchReady = true;
+      _dispatchPendingSearch();
+    });
+  }
 
-            final songsById = {for (final song in _songs) song.id: song};
-            final nativeResults = <Song>[];
-            for (final id in ids) {
-              final song = songsById[id];
-              if (song == null) return;
-              nativeResults.add(song);
-            }
-            final referenceResults = _filterSongs(_songs, query);
-            final preservesReferenceResults =
-                nativeResults.length == referenceResults.length &&
-                List<bool>.generate(
-                  nativeResults.length,
-                  (index) =>
-                      identical(nativeResults[index], referenceResults[index]),
-                ).every((matches) => matches);
-            if (!preservesReferenceResults) {
-              debugPrint(
-                'LibraryProvider: el motor nativo no coincide con el '
-                'filtrado Dart; se conserva el resultado de referencia.',
-              );
-              return;
-            }
-            _searchResults = nativeResults;
-          })
-          .catchError((Object error, StackTrace stackTrace) {
-            _reportSearchFailure('search', error, stackTrace);
-          }),
-    );
+  void _dispatchPendingSearch() {
+    if (_disposed || _searchInFlight || !_pendingSearchReady) return;
+    final query = _pendingSearchQuery;
+    final revision = _pendingSearchRevision;
+    if (query == null || revision == null) return;
+
+    _pendingSearchQuery = null;
+    _pendingSearchRevision = null;
+    _pendingSearchReady = false;
+    _searchInFlight = true;
+    unawaited(_runNativeSearch(query, revision));
+  }
+
+  Future<void> _runNativeSearch(String query, int revision) async {
+    try {
+      final ids = await _searchService.searchIds(query);
+      if (_isCurrentSearch(query, revision)) {
+        _searchResults = _rebuildSongsFromIds(ids, query);
+        notifyListeners();
+      }
+    } catch (error, stackTrace) {
+      _reportSearchFailure('search', error, stackTrace);
+      if (_isCurrentSearch(query, revision)) {
+        _searchResults = _filterSongs(_songs, query);
+        notifyListeners();
+      }
+    } finally {
+      _searchInFlight = false;
+      _dispatchPendingSearch();
+    }
+  }
+
+  bool _isCurrentSearch(String query, int revision) =>
+      !_disposed && revision == _searchRevision && query == _searchQuery;
+
+  List<Song> _rebuildSongsFromIds(List<String> ids, String query) {
+    final duplicateOffsets = <String, int>{};
+    final results = <Song>[];
+    for (final id in ids) {
+      final candidates = _songsById[id];
+      if (candidates == null || candidates.isEmpty) {
+        throw StateError('The native search returned an unknown song ID.');
+      }
+      if (candidates.length == 1) {
+        results.add(candidates.first);
+        continue;
+      }
+
+      var index = duplicateOffsets[id] ?? 0;
+      while (index < candidates.length && !_matches(candidates[index], query)) {
+        index++;
+      }
+      if (index == candidates.length) {
+        throw StateError(
+          'The native search returned an unmatched duplicate song ID.',
+        );
+      }
+      results.add(candidates[index]);
+      duplicateOffsets[id] = index + 1;
+    }
+    return results;
+  }
+
+  void _rebuildSongLookup() {
+    final songsById = <String, List<Song>>{};
+    for (final song in _songs) {
+      songsById.putIfAbsent(song.id, () => <Song>[]).add(song);
+    }
+    _songsById = songsById;
+  }
+
+  bool _matches(Song song, String query) {
+    final normalizedQuery = query.toLowerCase();
+    return song.title.toLowerCase().contains(normalizedQuery) ||
+        song.artist.toLowerCase().contains(normalizedQuery) ||
+        song.album.toLowerCase().contains(normalizedQuery);
   }
 
   List<Song> _filterSongs(List<Song> songs, String query) {
     if (query.isEmpty) return songs;
-    final normalizedQuery = query.toLowerCase();
-    return songs
-        .where(
-          (song) =>
-              song.title.toLowerCase().contains(normalizedQuery) ||
-              song.artist.toLowerCase().contains(normalizedQuery) ||
-              song.album.toLowerCase().contains(normalizedQuery),
-        )
-        .toList();
+    return songs.where((song) => _matches(song, query)).toList();
   }
 
   void _reportSearchFailure(
@@ -419,6 +484,11 @@ class LibraryProvider extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _searchDebounce?.cancel();
+    _searchDebounce = null;
+    _pendingSearchQuery = null;
+    _pendingSearchRevision = null;
+    _pendingSearchReady = false;
     _cancelled = true;
     _isLoading = false;
     _refreshPending = false;
