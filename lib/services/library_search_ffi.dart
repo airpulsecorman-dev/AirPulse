@@ -55,6 +55,10 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
   Future<void> _initialize() async {
     final ready = Completer<SendPort>();
     _readyCompleter = ready;
+    final readyFuture = ready.future.timeout(const Duration(seconds: 15));
+    unawaited(
+      readyFuture.then<void>((_) {}, onError: (Object _, StackTrace __) {}),
+    );
     _responseSubscription ??= _responses.listen(
       _handleResponse,
       onError: (Object error, StackTrace stackTrace) {
@@ -78,7 +82,7 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
         _isolate = null;
         throw const LibrarySearchFfiException('The FFI engine was closed.');
       }
-      _commands = await ready.future.timeout(const Duration(seconds: 15));
+      _commands = await readyFuture;
       await _request('initialize');
     } catch (_) {
       _closed = true;
