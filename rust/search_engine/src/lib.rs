@@ -821,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_destroy_is_idempotent_only_for_the_same_owner() {
+    fn repeated_owner_destroy_is_rejected_without_affecting_other_owners() {
         let first = airpulse_search_owner_create();
         let second = airpulse_search_owner_create();
         let second_index = create_populated_index(second);
