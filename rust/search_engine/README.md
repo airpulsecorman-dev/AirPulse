@@ -46,13 +46,20 @@ Rust 1.100.0 release library), the recorded median warm-search results were:
 
 | Library | Dart reference | Rust FFI + isolate | Rust vs Dart |
 | ---: | ---: | ---: | ---: |
-| 1,000 songs | 283 us | 149 us | 47% lower latency |
-| 5,000 songs | 1,368 us | 385 us | 72% lower latency |
-| 10,000 songs | 2,919 us | 742 us | 75% lower latency |
+| 1,000 songs | 286 us | 139 us | 51% lower latency |
+| 5,000 songs | 1,400 us | 413 us | 71% lower latency |
+| 10,000 songs | 2,811 us | 743 us | 74% lower latency |
 
 These are local measurements, not cross-device guarantees. Rust index build
-wall times were 12.4 ms, 9.9 ms, and 12.1 ms respectively; later updates took
-4.3 ms, 8.0 ms, and 16.1 ms. The FFI isolate's first startup was 292 ms in the
-run (subsequent worker starts were about 0.5 ms). Process RSS deltas were noisy
-and are reported by the benchmark rather than treated as reliable per-index
-memory values.
+wall times were 12.4 ms, 10.0 ms, and 11.9 ms respectively; later updates took
+4.6 ms, 10.4 ms, and 15.0 ms. The isolate's startup was 5.0 ms for the 1k
+sample and 0.4-0.6 ms for subsequent instances in this run. Rust process RSS
+deltas were approximately 7.0, 5.0, and 10.5 MiB; Dart's reference engine adds
+no per-song index allocation. Process RSS deltas are noisy and not allocator-
+isolated, so treat them as estimates.
+
+The Dart reference's initial library attachment took 187 us, 7 us, and 11 us,
+with later attachment/update calls at 8 us, 5 us, and 5 us; these are O(1)
+references, not index construction. Median Rust search was 62 us, 288 us, and
+582 us inside the C ABI, with 4 us, 10 us, and 13 us of worker conversion and
+63 us, 76 us, and 85 us estimated for isolate messaging/transfer.

@@ -178,7 +178,11 @@ pub extern "C" fn airpulse_search_results_id_at(
     out_len: *mut usize,
 ) -> *const u8 {
     guarded(std::ptr::null(), || {
-        if results.is_null() || out_len.is_null() {
+        if out_len.is_null() {
+            return std::ptr::null();
+        }
+        unsafe { *out_len = 0 };
+        if results.is_null() {
             return std::ptr::null();
         }
         let Some(id) = (unsafe { &*results.cast::<SearchResults>() })
@@ -323,6 +327,18 @@ mod tests {
             airpulse_search_index_replace(index, std::ptr::null(), 1),
             INVALID_ARGUMENT
         );
+        let invalid_query = [0xff];
+        let mut results = std::ptr::null_mut();
+        assert_eq!(
+            airpulse_search_index_search(
+                index,
+                invalid_query.as_ptr(),
+                invalid_query.len(),
+                &mut results
+            ),
+            INVALID_UTF8
+        );
+        assert!(results.is_null());
         assert_eq!(airpulse_search_index_destroy(index), OK);
     }
 

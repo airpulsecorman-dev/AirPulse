@@ -77,7 +77,7 @@ class _RecordingEngine extends LibrarySearchEngine {
 class _TestLibraryService extends LibraryService {
   _TestLibraryService(this.songs);
 
-  final List<Song> songs;
+  List<Song> songs;
 
   @override
   Future<bool> requestPermissions() async => true;
@@ -93,6 +93,9 @@ class _TestLibraryService extends LibraryService {
 
   @override
   Future<List<Playlist>> getAllPlaylists() async => const [];
+
+  @override
+  Future<void> deleteSongsFromDevice(List<Song> songs) async {}
 }
 
 void main() {
@@ -255,6 +258,34 @@ void main() {
 
       provider.setSearchQuery('');
       expect(provider.songs, songs);
+      provider.dispose();
+      await Future<void>.delayed(Duration.zero);
+    },
+  );
+
+  test(
+    'LibraryProvider resynchronizes the index after a reload and deletion',
+    () async {
+      final oldSong = _song('old', title: 'Old Library');
+      final library = _TestLibraryService([oldSong]);
+      final engine = _RecordingEngine();
+      final searchService = LibrarySearchService(nativeEngine: engine);
+      final provider = LibraryProvider(library, searchService: searchService);
+
+      await provider.loadLibrary();
+      await searchService.updateIndex(provider.songs);
+      expect(engine.indexedSongs, [oldSong]);
+
+      final newSong = _song('new', title: 'New Library');
+      library.songs = [newSong];
+      await provider.loadLibrary();
+      await searchService.updateIndex(provider.songs);
+      expect(engine.indexedSongs, [newSong]);
+
+      await provider.deleteSongs([newSong.id]);
+      await searchService.updateIndex(provider.songs);
+      expect(engine.indexedSongs, isEmpty);
+
       provider.dispose();
       await Future<void>.delayed(Duration.zero);
     },
