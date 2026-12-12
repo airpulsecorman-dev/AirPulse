@@ -497,6 +497,8 @@ void main() {
       final engine = FfiLibrarySearchEngine(libraryPath: _rustLibraryPath);
       addTearDown(engine.close);
       await engine.initialize();
+      await engine.updateIndex([]);
+      expect(await engine.searchIds(''), isEmpty);
       await engine.updateIndex([
         _song('first', title: 'Café Song'),
         _song('second', artist: 'Unicode 東京'),
@@ -506,6 +508,9 @@ void main() {
       expect(await engine.searchIds('東京'), ['second']);
       expect(await engine.searchIds('missing'), isEmpty);
       expect(await engine.searchIds(''), ['first', 'second']);
+      await engine.updateIndex([_song('second', artist: 'Unicode 東京')]);
+      expect(await engine.searchIds('café'), isEmpty);
+      expect(await engine.searchIds('東京'), ['second']);
     },
     skip: _rustLibraryPath.isEmpty
         ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'
