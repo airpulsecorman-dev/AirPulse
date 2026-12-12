@@ -1,0 +1,365 @@
+use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::slice;
+use std::str;
+
+const OK: i32 = 0;
+const INVALID_ARGUMENT: i32 = 1;
+const INVALID_UTF8: i32 = 2;
+const MALFORMED_INPUT: i32 = 3;
+const PANIC: i32 = 4;
+const MAX_INDEX_BYTES: usize = 256 * 1024 * 1024;
+const MAX_QUERY_BYTES: usize = 1024 * 1024;
+const MAX_RECORDS: usize = 1_000_000;
+
+#[derive(Default)]
+struct SearchIndex {
+    records: Vec<SearchRecord>,
+}
+
+struct SearchRecord {
+    id: String,
+    title: String,
+    artist: String,
+    album: String,
+}
+
+struct SearchResults {
+    ids: Vec<String>,
+}
+
+fn guarded<T>(fallback: T, operation: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(operation)).unwrap_or(fallback)
+}
+
+fn checked_slice<'a>(data: *const u8, len: usize, max_len: usize) -> Result<&'a [u8], i32> {
+    if len > max_len || (len > 0 && data.is_null()) {
+        return Err(INVALID_ARGUMENT);
+    }
+    if len == 0 {
+        return Ok(&[]);
+    }
+    // The caller must provide a readable buffer for the full length.
+    Ok(unsafe { slice::from_raw_parts(data, len) })
+}
+
+fn take_u32(bytes: &[u8], offset: &mut usize) -> Result<usize, i32> {
+    let end = offset.checked_add(4).ok_or(MALFORMED_INPUT)?;
+    let field = bytes.get(*offset..end).ok_or(MALFORMED_INPUT)?;
+    *offset = end;
+    Ok(u32::from_le_bytes(field.try_into().map_err(|_| MALFORMED_INPUT)?) as usize)
+}
+
+fn take_string(bytes: &[u8], offset: &mut usize) -> Result<String, i32> {
+    let len = take_u32(bytes, offset)?;
+    let end = offset.checked_add(len).ok_or(MALFORMED_INPUT)?;
+    let field = bytes.get(*offset..end).ok_or(MALFORMED_INPUT)?;
+    *offset = end;
+    let value = str::from_utf8(field).map_err(|_| INVALID_UTF8)?;
+    Ok(value.to_owned())
+}
+
+fn parse_records(bytes: &[u8]) -> Result<Vec<SearchRecord>, i32> {
+    let mut offset = 0;
+    let count = take_u32(bytes, &mut offset)?;
+    if count > MAX_RECORDS {
+        return Err(INVALID_ARGUMENT);
+    }
+
+    let mut records = Vec::with_capacity(count);
+    for _ in 0..count {
+        records.push(SearchRecord {
+            id: take_string(bytes, &mut offset)?,
+            title: take_string(bytes, &mut offset)?.to_lowercase(),
+            artist: take_string(bytes, &mut offset)?.to_lowercase(),
+            album: take_string(bytes, &mut offset)?.to_lowercase(),
+        });
+    }
+    if offset != bytes.len() {
+        return Err(MALFORMED_INPUT);
+    }
+    Ok(records)
+}
+
+#[no_mangle]
+pub extern "C" fn airpulse_search_index_create() -> *mut c_void {
+    guarded(std::ptr::null_mut(), || {
+        Box::into_raw(Box::<SearchIndex>::default()).cast()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn airpulse_search_index_destroy(index: *mut c_void) -> i32 {
+    guarded(PANIC, || {
+        if index.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        // The caller must destroy a live handle exactly once.
+        unsafe { drop(Box::from_raw(index.cast::<SearchIndex>())) };
+        OK
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn airpulse_search_index_replace(
+    index: *mut c_void,
+    data: *const u8,
+    data_len: usize,
+) -> i32 {
+    guarded(PANIC, || {
+        if index.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let bytes = match checked_slice(data, data_len, MAX_INDEX_BYTES) {
+            Ok(bytes) => bytes,
+            Err(error) => return error,
+        };
+        let records = match parse_records(bytes) {
+            Ok(records) => records,
+            Err(error) => return error,
+        };
+        unsafe { &mut *index.cast::<SearchIndex>() }.records = records;
+        OK
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn airpulse_search_index_search(
+    index: *mut c_void,
+    query: *const u8,
+    query_len: usize,
+    out_results: *mut *mut c_void,
+) -> i32 {
+    guarded(PANIC, || {
+        if index.is_null() || out_results.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        unsafe { *out_results = std::ptr::null_mut() };
+        let query_bytes = match checked_slice(query, query_len, MAX_QUERY_BYTES) {
+            Ok(bytes) => bytes,
+            Err(error) => return error,
+        };
+        let query = match str::from_utf8(query_bytes) {
+            Ok(query) => query.to_lowercase(),
+            Err(_) => return INVALID_UTF8,
+        };
+        let index = unsafe { &*index.cast::<SearchIndex>() };
+        let ids = index
+            .records
+            .iter()
+            .filter(|record| {
+                query.is_empty()
+                    || record.title.contains(&query)
+                    || record.artist.contains(&query)
+                    || record.album.contains(&query)
+            })
+            .map(|record| record.id.clone())
+            .collect();
+        let results = Box::new(SearchResults { ids });
+        unsafe { *out_results = Box::into_raw(results).cast() };
+        OK
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn airpulse_search_results_count(results: *const c_void) -> usize {
+    guarded(0, || {
+        if results.is_null() {
+            return 0;
+        }
+        unsafe { &*results.cast::<SearchResults>() }.ids.len()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn airpulse_search_results_id_at(
+    results: *const c_void,
+    position: usize,
+    out_len: *mut usize,
+) -> *const u8 {
+    guarded(std::ptr::null(), || {
+        if results.is_null() || out_len.is_null() {
+            return std::ptr::null();
+        }
+        let Some(id) = (unsafe { &*results.cast::<SearchResults>() })
+            .ids
+            .get(position)
+        else {
+            return std::ptr::null();
+        };
+        unsafe { *out_len = id.len() };
+        id.as_ptr()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn airpulse_search_results_destroy(results: *mut c_void) -> i32 {
+    guarded(PANIC, || {
+        if results.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        // Result pointers belong to this library and must be destroyed once.
+        unsafe { drop(Box::from_raw(results.cast::<SearchResults>())) };
+        OK
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode(records: &[(&str, &str, &str, &str)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        for record in records {
+            for value in [record.0, record.1, record.2, record.3] {
+                bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(value.as_bytes());
+            }
+        }
+        bytes
+    }
+
+    fn search(records: &[(&str, &str, &str, &str)], query: &str) -> Vec<String> {
+        let index = SearchIndex {
+            records: records
+                .iter()
+                .map(|(id, title, artist, album)| SearchRecord {
+                    id: (*id).to_owned(),
+                    title: title.to_lowercase(),
+                    artist: artist.to_lowercase(),
+                    album: album.to_lowercase(),
+                })
+                .collect(),
+        };
+        let query = query.to_lowercase();
+        index
+            .records
+            .iter()
+            .filter(|record| {
+                query.is_empty()
+                    || record.title.contains(&query)
+                    || record.artist.contains(&query)
+                    || record.album.contains(&query)
+            })
+            .map(|record| record.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn matches_title_artist_and_album() {
+        let records = [
+            ("1", "Blue Sky", "North", "Morning"),
+            ("2", "Quiet", "Blue North", "Night"),
+            ("3", "Other", "South", "Blue Sky"),
+        ];
+        assert_eq!(search(&records, "sky"), ["1", "3"]);
+        assert_eq!(search(&records, "north"), ["1", "2"]);
+        assert_eq!(search(&records, "morning"), ["1"]);
+    }
+
+    #[test]
+    fn no_match_and_empty_query_follow_library_semantics() {
+        let records = [("1", "One", "Artist", "Album"), ("2", "Two", "Artist", "Album")];
+        assert!(search(&records, "missing").is_empty());
+        assert_eq!(search(&records, ""), ["1", "2"]);
+    }
+
+    #[test]
+    fn matching_is_case_insensitive_without_accent_folding() {
+        let records = [("1", "CAFÉ", "ÄRTIST", "東京")];
+        assert_eq!(search(&records, "café"), ["1"]);
+        assert_eq!(search(&records, "ärtist"), ["1"]);
+        assert_eq!(search(&records, "cafe"), Vec::<String>::new());
+        assert_eq!(search(&records, "東京"), ["1"]);
+    }
+
+    #[test]
+    fn preserves_duplicate_matches_and_library_order() {
+        let records = [
+            ("later", "Echo", "A", "B"),
+            ("first", "Echo", "A", "B"),
+            ("later", "Echo", "A", "B"),
+        ];
+        assert_eq!(search(&records, "echo"), ["later", "first", "later"]);
+    }
+
+    #[test]
+    fn index_lifecycle_and_ffi_inputs_are_checked() {
+        assert_eq!(airpulse_search_index_destroy(std::ptr::null_mut()), INVALID_ARGUMENT);
+        assert_eq!(
+            airpulse_search_index_replace(std::ptr::null_mut(), std::ptr::null(), 0),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(
+            airpulse_search_index_search(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut()
+            ),
+            INVALID_ARGUMENT
+        );
+
+        let index = airpulse_search_index_create();
+        assert!(!index.is_null());
+        let malformed = [1, 0, 0, 0, 9, 0, 0, 0, b'x'];
+        assert_eq!(
+            airpulse_search_index_replace(index, malformed.as_ptr(), malformed.len()),
+            MALFORMED_INPUT
+        );
+        let invalid_utf8 = [1, 0, 0, 0, 1, 0, 0, 0, 0xff];
+        assert_eq!(
+            airpulse_search_index_replace(index, invalid_utf8.as_ptr(), invalid_utf8.len()),
+            INVALID_UTF8
+        );
+        assert_eq!(
+            airpulse_search_index_replace(index, std::ptr::null(), 1),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(airpulse_search_index_destroy(index), OK);
+    }
+
+    #[test]
+    fn ffi_results_are_owned_and_released_explicitly() {
+        let index = airpulse_search_index_create();
+        let records = encode(&[("song-1", "Café", "Artist", "Album")]);
+        assert_eq!(
+            airpulse_search_index_replace(index, records.as_ptr(), records.len()),
+            OK
+        );
+        let query = "café".as_bytes();
+        let mut results = std::ptr::null_mut();
+        assert_eq!(
+            airpulse_search_index_search(index, query.as_ptr(), query.len(), &mut results),
+            OK
+        );
+        assert_eq!(airpulse_search_results_count(results), 1);
+        let mut id_len = 0;
+        let id = airpulse_search_results_id_at(results, 0, &mut id_len);
+        assert_eq!(unsafe { str::from_utf8(slice::from_raw_parts(id, id_len)).unwrap() }, "song-1");
+        assert_eq!(airpulse_search_results_destroy(results), OK);
+        assert_eq!(airpulse_search_index_destroy(index), OK);
+    }
+
+    #[test]
+    fn index_replacement_is_atomic_for_invalid_payloads() {
+        let index = airpulse_search_index_create();
+        let valid = encode(&[("song-1", "One", "Artist", "Album")]);
+        assert_eq!(airpulse_search_index_replace(index, valid.as_ptr(), valid.len()), OK);
+        let invalid = [0, 0, 0, 0, 1];
+        assert_eq!(
+            airpulse_search_index_replace(index, invalid.as_ptr(), invalid.len()),
+            MALFORMED_INPUT
+        );
+        let query = "one".as_bytes();
+        let mut results = std::ptr::null_mut();
+        assert_eq!(
+            airpulse_search_index_search(index, query.as_ptr(), query.len(), &mut results),
+            OK
+        );
+        assert_eq!(airpulse_search_results_count(results), 1);
+        assert_eq!(airpulse_search_results_destroy(results), OK);
+        assert_eq!(airpulse_search_index_destroy(index), OK);
+    }
+}

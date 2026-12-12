@@ -32,6 +32,7 @@ migrate_working_dir/
 .pub-cache/
 .pub/
 /build/
+/rust/search_engine/target/
 
 # 🔐 Environment variables - NEVER commit these files with real credentials
 .env

@@ -1,0 +1,277 @@
+import 'dart:async';
+
+import 'package:airpulse/domain/entities/album.dart';
+import 'package:airpulse/domain/entities/artist.dart';
+import 'package:airpulse/domain/entities/playlist.dart';
+import 'package:airpulse/domain/entities/song.dart';
+import 'package:airpulse/presentation/providers/library_provider.dart';
+import 'package:airpulse/services/library_search_ffi.dart';
+import 'package:airpulse/services/library_search_service.dart';
+import 'package:airpulse/services/library_service.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+const _rustLibraryPath = String.fromEnvironment('AIRPULSE_RUST_LIBRARY');
+
+Song _song(
+  String id, {
+  String title = '',
+  String artist = '',
+  String album = '',
+}) => Song(
+  id: id,
+  title: title,
+  artist: artist,
+  album: album,
+  filePath: '/music/$id.mp3',
+  duration: Duration.zero,
+);
+
+class _RecordingEngine extends LibrarySearchEngine {
+  int initializeCount = 0;
+  int closeCount = 0;
+  int updateCount = 0;
+  bool failInitialize = false;
+  bool failUpdate = false;
+  bool failSearch = false;
+  List<Song> indexedSongs = const [];
+  final List<String> searchedQueries = [];
+  Completer<void>? nextSearch;
+
+  @override
+  Future<void> initialize() async {
+    initializeCount++;
+    if (failInitialize) throw StateError('injected initialize failure');
+  }
+
+  @override
+  Future<void> updateIndex(List<Song> songs) async {
+    updateCount++;
+    if (failUpdate) throw StateError('injected index update failure');
+    indexedSongs = List<Song>.of(songs);
+  }
+
+  @override
+  Future<List<String>> searchIds(String query) async {
+    searchedQueries.add(query);
+    nextSearch?.complete();
+    if (failSearch) throw StateError('injected search failure');
+    final normalizedQuery = query.toLowerCase();
+    return indexedSongs
+        .where(
+          (song) =>
+              normalizedQuery.isEmpty ||
+              song.title.toLowerCase().contains(normalizedQuery) ||
+              song.artist.toLowerCase().contains(normalizedQuery) ||
+              song.album.toLowerCase().contains(normalizedQuery),
+        )
+        .map((song) => song.id)
+        .toList();
+  }
+
+  @override
+  Future<void> close() async {
+    closeCount++;
+  }
+}
+
+class _TestLibraryService extends LibraryService {
+  _TestLibraryService(this.songs);
+
+  final List<Song> songs;
+
+  @override
+  Future<bool> requestPermissions() async => true;
+
+  @override
+  Future<List<Song>> getAllSongs() async => songs;
+
+  @override
+  Future<List<Album>> getAllAlbums([List<Song>? songs]) async => const [];
+
+  @override
+  Future<List<Artist>> getAllArtists([List<Song>? songs]) async => const [];
+
+  @override
+  Future<List<Playlist>> getAllPlaylists() async => const [];
+}
+
+void main() {
+  group('Dart library search fallback', () {
+    test('matches title, artist, and album with legacy lowercase semantics', () async {
+      final engine = DartLibrarySearchEngine();
+      final songs = [
+        _song('title', title: 'CAFÉ del MAR'),
+        _song('artist', artist: 'Álvaro'),
+        _song('album', album: '東京 Nights'),
+      ];
+
+      await engine.initialize();
+      await engine.updateIndex(songs);
+
+      expect(await engine.searchIds('café'), ['title']);
+      expect(await engine.searchIds('álvaro'), ['artist']);
+      expect(await engine.searchIds('東京'), ['album']);
+      expect(await engine.searchIds('cafe'), isEmpty);
+      expect(await engine.searchIds(''), ['title', 'artist', 'album']);
+      await engine.close();
+    });
+  });
+
+  group('LibrarySearchService', () {
+    test('initializes once and keeps its index for successive searches', () async {
+      final native = _RecordingEngine();
+      final service = LibrarySearchService(nativeEngine: native);
+      final songs = [
+        _song('one', title: 'Blue Sky'),
+        _song('two', artist: 'Blue North'),
+      ];
+
+      await service.initialize();
+      await service.initialize();
+      await service.updateIndex(songs);
+
+      expect(native.initializeCount, 1);
+      expect(native.updateCount, 1);
+      expect(await service.searchIds('sky'), ['one']);
+      expect(await service.searchIds('blue'), ['one', 'two']);
+      expect(native.updateCount, 1);
+
+      await service.close();
+      expect(native.closeCount, 1);
+      await service.close();
+      expect(native.closeCount, 1);
+    });
+
+    test('updates the index when the library changes', () async {
+      final native = _RecordingEngine();
+      final service = LibrarySearchService(nativeEngine: native);
+      await service.updateIndex([_song('old', title: 'First')]);
+      expect(await service.searchIds('first'), ['old']);
+
+      await service.updateIndex([_song('new', title: 'Second')]);
+      expect(await service.searchIds('first'), isEmpty);
+      expect(await service.searchIds('second'), ['new']);
+      expect(native.updateCount, 2);
+      await service.close();
+    });
+
+    test('falls back to Dart and reports native initialization errors', () async {
+      final native = _RecordingEngine()..failInitialize = true;
+      final fallback = DartLibrarySearchEngine();
+      final service = LibrarySearchService(
+        nativeEngine: native,
+        fallbackEngine: fallback,
+      );
+
+      await service.updateIndex([_song('one', title: 'First')]);
+
+      expect(await service.searchIds('first'), ['one']);
+      expect(native.initializeCount, 1);
+      await service.close();
+    });
+
+    test('falls back after native update and search failures', () async {
+      final native = _RecordingEngine()..failUpdate = true;
+      final service = LibrarySearchService(
+        nativeEngine: native,
+        fallbackEngine: DartLibrarySearchEngine(),
+      );
+      final songs = [_song('one', album: 'Fallback Album')];
+
+      await service.updateIndex(songs);
+      expect(await service.searchIds('fallback'), ['one']);
+
+      await service.close();
+
+      final failingSearch = _RecordingEngine()..failSearch = true;
+      final searchFallback = LibrarySearchService(
+        nativeEngine: failingSearch,
+        fallbackEngine: DartLibrarySearchEngine(),
+      );
+      await searchFallback.updateIndex(songs);
+      expect(await searchFallback.searchIds('album'), ['one']);
+      await searchFallback.close();
+    });
+
+    test('surfaces calls made after close', () async {
+      final service = LibrarySearchService();
+      await service.initialize();
+      await service.close();
+
+      await expectLater(
+        service.searchIds('query'),
+        throwsA(isA<StateError>()),
+      );
+    });
+
+    test(
+      'uses the Dart fallback if the FFI library cannot be opened',
+      () async {
+        final service = LibrarySearchService(
+          nativeEngine: FfiLibrarySearchEngine(
+            libraryPath: '/invalid/airpulse_search_library',
+          ),
+        );
+
+        await service.updateIndex([_song('one', title: 'Recovered')]);
+        expect(await service.searchIds('recovered'), ['one']);
+        await service.close();
+      },
+    );
+  });
+
+  test('LibraryProvider indexes loaded songs without changing search results', () async {
+    final songs = [
+      _song('one', title: 'Café Song'),
+      _song('two', artist: 'Café Artist'),
+      _song('three', album: 'Night'),
+    ];
+    final engine = _RecordingEngine();
+    final searchService = LibrarySearchService(nativeEngine: engine);
+    final provider = LibraryProvider(
+      _TestLibraryService(songs),
+      searchService: searchService,
+    );
+
+    await provider.loadLibrary();
+    expect(engine.indexedSongs, songs);
+
+    final searchCompleted = Completer<void>();
+    engine.nextSearch = searchCompleted;
+    provider.setSearchQuery('CAFÉ');
+    expect(provider.songs, [songs[0], songs[1]]);
+    await searchCompleted.future.timeout(const Duration(seconds: 2));
+    await Future<void>.delayed(Duration.zero);
+    expect(provider.songs, [songs[0], songs[1]]);
+
+    provider.setSearchQuery('');
+    expect(provider.songs, songs);
+    provider.dispose();
+    await Future<void>.delayed(Duration.zero);
+  });
+
+  test(
+    'keeps one native index in its dedicated isolate and releases it on close',
+    () async {
+      final engine = FfiLibrarySearchEngine(libraryPath: _rustLibraryPath);
+      final songs = [
+        _song('first', title: 'Café Song'),
+        _song('second', artist: 'Unicode 東京'),
+      ];
+
+      await engine.initialize();
+      await engine.updateIndex(songs);
+      expect(await engine.searchIds('café'), ['first']);
+      expect(await engine.searchIds('東京'), ['second']);
+      expect(await engine.searchIds(''), ['first', 'second']);
+      await engine.close();
+      await expectLater(
+        engine.searchIds('café'),
+        throwsA(isA<StateError>()),
+      );
+    },
+    skip: _rustLibraryPath.isEmpty
+        ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'
+        : false,
+  );
+}

@@ -29,6 +29,10 @@ android {
         versionName = flutter.versionName
     }
 
+    sourceSets.getByName("main") {
+        jniLibs.srcDir(layout.buildDirectory.dir("generated/rust-jniLibs"))
+    }
+
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.
@@ -54,4 +58,28 @@ flutter {
 dependencies {
     implementation("com.ngrok:ngrok-java:1.1.1")
     runtimeOnly("com.ngrok:ngrok-java-native:1.1.1:linux-android-aarch_64")
+}
+
+val buildRustSearch by tasks.registering(Exec::class) {
+    val crateDirectory = rootProject.file("../rust/search_engine")
+    val buildScript = rootProject.file("../tool/build_rust_android.sh")
+    val generatedJniLibs = layout.buildDirectory.dir("generated/rust-jniLibs")
+
+    inputs.files(fileTree(crateDirectory) {
+        exclude("target/**")
+    })
+    inputs.file(buildScript)
+    outputs.dir(generatedJniLibs)
+
+    commandLine(
+        "bash",
+        buildScript.absolutePath,
+        android.ndkDirectory.absolutePath,
+        generatedJniLibs.get().asFile.absolutePath,
+        flutter.minSdkVersion.toString(),
+    )
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(buildRustSearch)
 }

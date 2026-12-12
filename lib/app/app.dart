@@ -22,6 +22,7 @@ import '../presentation/pages/settings_page.dart';
 import '../presentation/pages/nearby_share_page.dart';
 import '../services/audio_service.dart';
 import '../services/library_service.dart';
+import '../services/library_search_service.dart';
 import '../services/local_server_service.dart';
 import '../services/qr_service.dart';
 import '../core/di/service_locator.dart';
@@ -79,7 +80,10 @@ class _AirPulseAppState extends State<AirPulseApp> {
           create: (_) => AudioProvider(sl<AudioService>()),
         ),
         ChangeNotifierProvider(
-          create: (_) => LibraryProvider(sl<LibraryService>()),
+          create: (_) => LibraryProvider(
+            sl<LibraryService>(),
+            searchService: LibrarySearchService.forCurrentPlatform(),
+          ),
         ),
         ChangeNotifierProvider(
           create: (_) => ServerProvider(
