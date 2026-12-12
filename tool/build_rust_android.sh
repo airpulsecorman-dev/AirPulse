@@ -13,7 +13,13 @@ repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 crate_dir="$repo_root/rust/search_engine"
 
 case "$(uname -s)-$(uname -m)" in
-  Darwin-arm64) host_tag="darwin-arm64" ;;
+  Darwin-arm64)
+    if [[ -d "$ndk_dir/toolchains/llvm/prebuilt/darwin-arm64" ]]; then
+      host_tag="darwin-arm64"
+    else
+      host_tag="darwin-x86_64"
+    fi
+    ;;
   Darwin-x86_64) host_tag="darwin-x86_64" ;;
   Linux-x86_64) host_tag="linux-x86_64" ;;
   *)
