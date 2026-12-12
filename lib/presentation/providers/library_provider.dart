@@ -342,12 +342,17 @@ class LibraryProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> deleteSongs(List<String> ids) async {
+  Future<SongDeletionResult> deleteSongs(List<String> ids) async {
     final idSet = ids.toSet();
     final toDelete = _songs.where((s) => idSet.contains(s.id)).toList();
-    if (toDelete.isEmpty) return;
+    if (toDelete.isEmpty) {
+      return SongDeletionResult(
+        status: SongDeletionStatus.completed,
+        deletedSongIds: const {},
+      );
+    }
     final result = await _libraryService.deleteSongsFromDevice(toDelete);
-    if (_disposed) return;
+    if (_disposed) return result;
     if (result.status == SongDeletionStatus.failed ||
         result.status == SongDeletionStatus.rejected ||
         result.status == SongDeletionStatus.partial) {
@@ -356,19 +361,31 @@ class LibraryProvider extends ChangeNotifier {
         '${result.message ?? 'No songs were confirmed as deleted.'}',
       );
     }
-    final confirmedIds = result.deletedSongIds.intersection(idSet);
-    if (confirmedIds.isEmpty) return;
+    if (!idSet.containsAll(result.deletedSongIds)) {
+      return SongDeletionResult(
+        status: SongDeletionStatus.failed,
+        deletedSongIds: const {},
+        message: 'The deletion response included unrequested song IDs.',
+      );
+    }
     if (result.status == SongDeletionStatus.completed &&
-        !confirmedIds.containsAll(toDelete.map((song) => song.id))) {
+        !result.deletedSongIds.containsAll(toDelete.map((song) => song.id))) {
       debugPrint(
         'LibraryProvider: completed deletion response omitted requested IDs.',
       );
-      return;
+      return SongDeletionResult(
+        status: SongDeletionStatus.failed,
+        deletedSongIds: const {},
+        message: 'The deletion response omitted requested song IDs.',
+      );
     }
+    final confirmedIds = result.deletedSongIds;
+    if (confirmedIds.isEmpty) return result;
     _filePickerSongs.removeWhere((id, _) => confirmedIds.contains(id));
     _applyLibraryMutation(
       _songs.where((song) => !confirmedIds.contains(song.id)).toList(),
     );
+    return result;
   }
 
   Future<void> _refreshPlaylists() async {

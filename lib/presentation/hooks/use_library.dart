@@ -6,6 +6,7 @@ import '../../domain/entities/song.dart';
 import '../../domain/entities/album.dart';
 import '../../domain/entities/artist.dart';
 import '../../domain/entities/playlist.dart';
+import '../../domain/entities/song_deletion_result.dart';
 
 /// Hook para acceder a la biblioteca de música.
 LibraryHookResult useLibrary(BuildContext context) {
@@ -47,7 +48,7 @@ class LibraryHookResult {
   final Future<void> Function(String, Song) addSongToPlaylist;
   final Future<void> Function(String) deletePlaylist;
   final Future<void> Function() addSongsFromFiles;
-  final Future<void> Function(List<String>) deleteSongs;
+  final Future<SongDeletionResult> Function(List<String>) deleteSongs;
 
   const LibraryHookResult({
     required this.songs,

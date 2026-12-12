@@ -12,6 +12,7 @@ import '../components/player_bar.dart';
 import '../providers/auth_provider.dart';
 import '../providers/favorites_provider.dart';
 import '../../domain/entities/song.dart';
+import '../../domain/entities/song_deletion_result.dart';
 import 'album_detail_page.dart';
 import '../widgets/share_options_dialog.dart';
 import 'artist_detail_page.dart';
@@ -310,7 +311,7 @@ class _SongsList extends StatefulWidget {
   final VoidCallback onAddSongs;
   final Future<void> Function() onRefresh;
   final Color accentColor;
-  final void Function(List<String>) onDeleteSongs;
+  final Future<SongDeletionResult> Function(List<String>) onDeleteSongs;
 
   const _SongsList({
     required this.songs,
@@ -400,10 +401,37 @@ class _SongsListState extends State<_SongsList> {
           ),
           TextButton(
             style: TextButton.styleFrom(foregroundColor: AppColors.error),
-            onPressed: () {
+            onPressed: () async {
+              final ids = _selected.toList();
               Navigator.pop(context);
-              widget.onDeleteSongs(_selected.toList());
-              setState(() => _selected.clear());
+              try {
+                final result = await widget.onDeleteSongs(ids);
+                if (!mounted) return;
+                setState(() => _selected.removeAll(result.deletedSongIds));
+                if (result.status != SongDeletionStatus.completed) {
+                  final message =
+                      result.message ??
+                      switch (result.status) {
+                        SongDeletionStatus.cancelled =>
+                          'El borrado fue cancelado.',
+                        SongDeletionStatus.rejected =>
+                          'El sistema rechazó el borrado.',
+                        SongDeletionStatus.partial =>
+                          'Algunas canciones no se pudieron eliminar.',
+                        SongDeletionStatus.failed =>
+                          'No se pudo confirmar el borrado.',
+                        SongDeletionStatus.completed => '',
+                      };
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text(message)),
+                  );
+                }
+              } catch (error) {
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Error al borrar canciones: $error')),
+                );
+              }
             },
             child: const Text('Eliminar'),
           ),
