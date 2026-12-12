@@ -5,8 +5,6 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:ffi/ffi.dart';
-
 import '../domain/entities/song.dart';
 import 'library_search_service.dart';
 
@@ -23,8 +21,12 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
   SendPort? _commands;
   StreamSubscription<dynamic>? _responseSubscription;
   Completer<SendPort>? _readyCompleter;
+  Completer<void>? _isolateExitCompleter;
   Future<void>? _initialization;
   Future<void>? _closeFuture;
+  _RustSearchBindings? _cleanupBindings;
+  int? _ownerId;
+  bool _responsesClosed = false;
   int _nextRequestId = 0;
   bool _closed = false;
   Duration? _lastIndexDuration;
@@ -55,6 +57,7 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
   Future<void> _initialize() async {
     final ready = Completer<SendPort>();
     _readyCompleter = ready;
+    _isolateExitCompleter = Completer<void>();
     final readyFuture = ready.future.timeout(const Duration(seconds: 15));
     unawaited(
       readyFuture.then<void>((_) {}, onError: (Object _, StackTrace __) {}),
@@ -86,12 +89,14 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
       await _request('initialize');
     } catch (_) {
       _closed = true;
-      _isolate?.kill(priority: Isolate.immediate);
+      final isolate = _isolate;
+      if (isolate != null) {
+        isolate.kill(priority: Isolate.immediate);
+        await _isolateExitCompleter!.future;
+      }
       _isolate = null;
       _commands = null;
-      await _responseSubscription?.cancel();
-      _responseSubscription = null;
-      _responses.close();
+      _closeResponses();
       rethrow;
     }
   }
@@ -142,12 +147,14 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
         );
       }
     } finally {
-      _isolate?.kill(priority: Isolate.immediate);
+      final isolate = _isolate;
+      if (isolate != null) {
+        isolate.kill(priority: Isolate.immediate);
+        await _isolateExitCompleter!.future;
+      }
       _isolate = null;
       _commands = null;
-      await _responseSubscription?.cancel();
-      _responseSubscription = null;
-      _responses.close();
+      _closeResponses();
       _failPending(closedError);
     }
   }
@@ -162,6 +169,7 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
           ),
         );
       }
+      _closed = true;
       _commands = null;
       _isolate = null;
       if (_pending.isNotEmpty) {
@@ -171,6 +179,21 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
           ),
         );
       }
+      try {
+        _destroyNativeOwnerResources();
+      } finally {
+        final exited = _isolateExitCompleter;
+        if (exited != null && !exited.isCompleted) exited.complete();
+        _closeResponses();
+      }
+      return;
+    }
+    if (message is List &&
+        message.length == 2 &&
+        message[0] == 'owner' &&
+        message[1] is int) {
+      _ownerId = message[1] as int;
+      _cleanupBindings = _RustSearchBindings.open(libraryPath);
       return;
     }
     if (message is SendPort) {
@@ -221,6 +244,24 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
       if (!completer.isCompleted) completer.completeError(error);
     }
     _pending.clear();
+  }
+
+  void _destroyNativeOwnerResources() {
+    final ownerId = _ownerId;
+    if (ownerId == null) return;
+    final bindings = _cleanupBindings ?? _RustSearchBindings.open(libraryPath);
+    bindings.destroyOwner(ownerId);
+    _ownerId = null;
+    _cleanupBindings = null;
+  }
+
+  void _closeResponses() {
+    if (_responsesClosed) return;
+    _responsesClosed = true;
+    final subscription = _responseSubscription;
+    _responseSubscription = null;
+    if (subscription != null) unawaited(subscription.cancel());
+    _responses.close();
   }
 
   Future<Object?> _request(String operation, [Object? payload]) {
@@ -294,6 +335,8 @@ void _librarySearchWorker(Map<String, Object?> configuration) {
   final bindings = _RustSearchBindings.open(
     configuration['libraryPath'] as String?,
   );
+  final ownerId = bindings.createOwner();
+  replyTo.send(<Object?>['owner', ownerId]);
   Pointer<Void>? index;
   commands.listen((message) {
     if (message is! List || message.length != 3) return;
@@ -307,13 +350,13 @@ void _librarySearchWorker(Map<String, Object?> configuration) {
       var ffiMicros = 0;
       switch (operation) {
         case 'initialize':
-          index = bindings.createIndex();
+          index = bindings.createIndex(ownerId);
           value = true;
           break;
         case 'update':
           final stopwatch = Stopwatch()..start();
           final songs = (payload! as List).cast<Song>();
-          bindings.replaceIndex(index!, _encodeSongs(songs));
+          bindings.replaceIndex(index!, _encodeSongs(songs), ownerId);
           stopwatch.stop();
           indexMicros = stopwatch.elapsedMicroseconds;
           ffiMicros = bindings.lastFfiCallDuration?.inMicroseconds ?? 0;
@@ -321,7 +364,7 @@ void _librarySearchWorker(Map<String, Object?> configuration) {
           break;
         case 'search':
           final stopwatch = Stopwatch()..start();
-          value = bindings.search(index!, payload! as List<int>);
+          value = bindings.search(index!, payload! as List<int>, ownerId);
           stopwatch.stop();
           searchMicros = stopwatch.elapsedMicroseconds;
           ffiMicros = bindings.lastFfiCallDuration?.inMicroseconds ?? 0;
@@ -374,9 +417,28 @@ class _RustSearchBindings {
   final DynamicLibrary _library;
   Duration? lastFfiCallDuration;
 
-  late final Pointer<Void> Function() _create = _library
-      .lookupFunction<Pointer<Void> Function(), Pointer<Void> Function()>(
-        'airpulse_search_index_create',
+  late final int Function() _createOwner = _library
+      .lookupFunction<Uint64 Function(), int Function()>(
+        'airpulse_search_owner_create',
+      );
+  late final Pointer<Void> Function(int) _createForOwner = _library
+      .lookupFunction<
+        Pointer<Void> Function(Uint64),
+        Pointer<Void> Function(int)
+      >('airpulse_search_index_create_for_owner');
+  late final Pointer<Void> Function(int, int) _allocateBuffer = _library
+      .lookupFunction<
+        Pointer<Void> Function(Uint64, IntPtr),
+        Pointer<Void> Function(int, int)
+      >('airpulse_search_owner_allocate_buffer');
+  late final int Function(int, Pointer<Void>) _releaseBuffer = _library
+      .lookupFunction<
+        Int32 Function(Uint64, Pointer<Void>),
+        int Function(int, Pointer<Void>)
+      >('airpulse_search_owner_release_buffer');
+  late final int Function(int) _destroyOwner = _library
+      .lookupFunction<Int32 Function(Uint64), int Function(int)>(
+        'airpulse_search_owner_destroy',
       );
   late final int Function(Pointer<Void>) _destroy = _library
       .lookupFunction<
@@ -420,17 +482,6 @@ class _RustSearchBindings {
         Int32 Function(Pointer<Void>),
         int Function(Pointer<Void>)
       >('airpulse_search_results_destroy');
-  late final Pointer<Void> Function(int) _malloc = DynamicLibrary.process()
-      .lookupFunction<
-        Pointer<Void> Function(IntPtr),
-        Pointer<Void> Function(int)
-      >('malloc');
-  late final void Function(Pointer<Void>) _free = DynamicLibrary.process()
-      .lookupFunction<
-        Void Function(Pointer<Void>),
-        void Function(Pointer<Void>)
-      >('free');
-
   factory _RustSearchBindings.open(String? libraryPath) {
     final path = libraryPath ?? _defaultLibraryPath();
     return _RustSearchBindings(
@@ -440,8 +491,16 @@ class _RustSearchBindings {
     );
   }
 
-  Pointer<Void> createIndex() {
-    final index = _create();
+  int createOwner() {
+    final ownerId = _createOwner();
+    if (ownerId == 0) {
+      throw const LibrarySearchFfiException('Rust could not create an owner.');
+    }
+    return ownerId;
+  }
+
+  Pointer<Void> createIndex(int ownerId) {
+    final index = _createForOwner(ownerId);
     if (index == nullptr) {
       throw const LibrarySearchFfiException('Rust could not create the index.');
     }
@@ -453,8 +512,13 @@ class _RustSearchBindings {
     if (status != 0) _throwStatus('destroy index', status);
   }
 
-  void replaceIndex(Pointer<Void> index, Uint8List data) {
-    final pointer = _allocate(data);
+  void destroyOwner(int ownerId) {
+    final status = _destroyOwner(ownerId);
+    if (status != 0) _throwStatus('destroy owner resources', status);
+  }
+
+  void replaceIndex(Pointer<Void> index, Uint8List data, int ownerId) {
+    final pointer = _allocate(data, ownerId);
     try {
       final stopwatch = Stopwatch()..start();
       final status = _replace(index, pointer.cast<Uint8>(), data.length);
@@ -462,15 +526,15 @@ class _RustSearchBindings {
       lastFfiCallDuration = stopwatch.elapsed;
       if (status != 0) _throwStatus('replace index', status);
     } finally {
-      _free(pointer);
+      _free(pointer, ownerId);
     }
   }
 
-  List<String> search(Pointer<Void> index, List<int> query) {
+  List<String> search(Pointer<Void> index, List<int> query, int ownerId) {
     final queryBytes = Uint8List.fromList(query);
-    final queryPointer = _allocate(queryBytes);
+    final queryPointer = _allocate(queryBytes, ownerId);
     try {
-      final resultPointerPointer = _allocatePointer();
+      final resultPointerPointer = _allocatePointer(ownerId);
       Pointer<Void> results = nullptr;
       try {
         final stopwatch = Stopwatch()..start();
@@ -497,7 +561,7 @@ class _RustSearchBindings {
         }
         final ids = <String>[];
         for (var position = 0; position < count; position++) {
-          final idLength = _allocateSize();
+          final idLength = _allocateSize(ownerId);
           try {
             final idPointer = _resultIdAt(
               results,
@@ -516,7 +580,7 @@ class _RustSearchBindings {
               utf8.decode(idPointer.asTypedList(length), allowMalformed: false),
             );
           } finally {
-            _free(idLength);
+            _free(idLength, ownerId);
           }
         }
         return ids;
@@ -527,16 +591,16 @@ class _RustSearchBindings {
             if (status != 0) _throwStatus('destroy results', status);
           }
         } finally {
-          calloc.free(resultPointerPointer);
+          _free(resultPointerPointer.cast<Void>(), ownerId);
         }
       }
     } finally {
-      _free(queryPointer);
+      _free(queryPointer, ownerId);
     }
   }
 
-  Pointer<Void> _allocate(Uint8List bytes) {
-    final pointer = _malloc(bytes.isEmpty ? 1 : bytes.length);
+  Pointer<Void> _allocate(Uint8List bytes, int ownerId) {
+    final pointer = _allocateBuffer(ownerId, bytes.isEmpty ? 1 : bytes.length);
     if (pointer == nullptr) {
       throw const LibrarySearchFfiException('Native memory allocation failed.');
     }
@@ -546,14 +610,25 @@ class _RustSearchBindings {
     return pointer;
   }
 
-  Pointer<Pointer<Void>> _allocatePointer() => calloc<Pointer<Void>>();
+  Pointer<Pointer<Void>> _allocatePointer(int ownerId) {
+    final pointer = _allocateBuffer(ownerId, sizeOf<Pointer<Void>>());
+    if (pointer == nullptr) {
+      throw const LibrarySearchFfiException('Native memory allocation failed.');
+    }
+    return pointer.cast<Pointer<Void>>();
+  }
 
-  Pointer<Void> _allocateSize() {
-    final pointer = _malloc(sizeOf<IntPtr>());
+  Pointer<Void> _allocateSize(int ownerId) {
+    final pointer = _allocateBuffer(ownerId, sizeOf<IntPtr>());
     if (pointer == nullptr) {
       throw const LibrarySearchFfiException('Native memory allocation failed.');
     }
     return pointer;
+  }
+
+  void _free(Pointer<Void> pointer, int ownerId) {
+    final status = _releaseBuffer(ownerId, pointer);
+    if (status != 0) _throwStatus('release temporary buffer', status);
   }
 
   Never _throwStatus(String operation, int status) {

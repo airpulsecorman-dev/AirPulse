@@ -1,7 +1,15 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 use std::str;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+unsafe extern "C" {
+    fn calloc(count: usize, size: usize) -> *mut c_void;
+    fn free(pointer: *mut c_void);
+}
 
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = 1;
@@ -11,6 +19,22 @@ const PANIC: i32 = 4;
 const MAX_INDEX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_QUERY_BYTES: usize = 1024 * 1024;
 const MAX_RECORDS: usize = 1_000_000;
+
+static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+static RESOURCES: OnceLock<Mutex<HashMap<usize, RegisteredResource>>> = OnceLock::new();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourceKind {
+    Index,
+    Results,
+    Buffer,
+}
+
+#[derive(Clone, Copy)]
+struct RegisteredResource {
+    owner_id: u64,
+    kind: ResourceKind,
+}
 
 #[derive(Default)]
 struct SearchIndex {
@@ -30,6 +54,40 @@ struct SearchResults {
 
 fn guarded<T>(fallback: T, operation: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(operation)).unwrap_or(fallback)
+}
+
+fn resources() -> &'static Mutex<HashMap<usize, RegisteredResource>> {
+    RESOURCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_resource(owner_id: u64, address: usize, kind: ResourceKind) {
+    resources()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(address, RegisteredResource { owner_id, kind });
+}
+
+fn registered_owner(address: usize, kind: ResourceKind) -> Option<u64> {
+    resources()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&address)
+        .filter(|resource| resource.kind == kind)
+        .map(|resource| resource.owner_id)
+}
+
+fn unregister_resource(address: usize, kind: ResourceKind) -> Option<u64> {
+    let mut resources = resources()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if resources
+        .get(&address)
+        .is_some_and(|resource| resource.kind == kind)
+    {
+        resources.remove(&address).map(|resource| resource.owner_id)
+    } else {
+        None
+    }
 }
 
 fn checked_slice<'a>(data: *const u8, len: usize, max_len: usize) -> Result<&'a [u8], i32> {
@@ -89,11 +147,99 @@ pub extern "C" fn airpulse_search_index_create() -> *mut c_void {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn airpulse_search_owner_create() -> u64 {
+    NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_search_index_create_for_owner(owner_id: u64) -> *mut c_void {
+    guarded(std::ptr::null_mut(), || {
+        if owner_id == 0 {
+            return std::ptr::null_mut();
+        }
+        let mut index = Box::<SearchIndex>::default();
+        let address = (&mut *index as *mut SearchIndex) as usize;
+        register_resource(owner_id, address, ResourceKind::Index);
+        Box::into_raw(index).cast()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_search_owner_allocate_buffer(owner_id: u64, size: usize) -> *mut c_void {
+    guarded(std::ptr::null_mut(), || {
+        if owner_id == 0 || size == 0 {
+            return std::ptr::null_mut();
+        }
+        let buffer = unsafe { calloc(1, size) };
+        if buffer.is_null() {
+            return std::ptr::null_mut();
+        }
+        register_resource(owner_id, buffer as usize, ResourceKind::Buffer);
+        buffer
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_search_owner_release_buffer(owner_id: u64, buffer: *mut c_void) -> i32 {
+    guarded(PANIC, || {
+        if buffer.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let address = buffer as usize;
+        let mut resources = resources()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let is_owned_buffer = resources.get(&address).is_some_and(|resource| {
+            resource.owner_id == owner_id && resource.kind == ResourceKind::Buffer
+        });
+        if !is_owned_buffer {
+            return INVALID_ARGUMENT;
+        }
+        resources.remove(&address);
+        drop(resources);
+        unsafe { free(buffer) };
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_search_owner_destroy(owner_id: u64) -> i32 {
+    guarded(PANIC, || {
+        let owned_resources = {
+            let mut resources = resources()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let addresses: Vec<_> = resources
+                .iter()
+                .filter_map(|(address, resource)| {
+                    (resource.owner_id == owner_id).then_some((*address, resource.kind))
+                })
+                .collect();
+            for (address, _) in &addresses {
+                resources.remove(address);
+            }
+            addresses
+        };
+        for (address, kind) in owned_resources {
+            unsafe {
+                match kind {
+                    ResourceKind::Index => drop(Box::from_raw(address as *mut SearchIndex)),
+                    ResourceKind::Results => drop(Box::from_raw(address as *mut SearchResults)),
+                    ResourceKind::Buffer => free(address as *mut c_void),
+                }
+            }
+        }
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn airpulse_search_index_destroy(index: *mut c_void) -> i32 {
     guarded(PANIC, || {
         if index.is_null() {
             return INVALID_ARGUMENT;
         }
+        unregister_resource(index as usize, ResourceKind::Index);
         // The caller must destroy a live handle exactly once.
         unsafe { drop(Box::from_raw(index.cast::<SearchIndex>())) };
         OK
@@ -143,6 +289,7 @@ pub extern "C" fn airpulse_search_index_search(
             Ok(query) => query.to_lowercase(),
             Err(_) => return INVALID_UTF8,
         };
+        let owner_id = registered_owner(index as usize, ResourceKind::Index);
         let index = unsafe { &*index.cast::<SearchIndex>() };
         let ids = index
             .records
@@ -155,7 +302,11 @@ pub extern "C" fn airpulse_search_index_search(
             })
             .map(|record| record.id.clone())
             .collect();
-        let results = Box::new(SearchResults { ids });
+        let mut results = Box::new(SearchResults { ids });
+        if let Some(owner_id) = owner_id {
+            let address = (&mut *results as *mut SearchResults) as usize;
+            register_resource(owner_id, address, ResourceKind::Results);
+        }
         unsafe { *out_results = Box::into_raw(results).cast() };
         OK
     })
@@ -202,6 +353,7 @@ pub extern "C" fn airpulse_search_results_destroy(results: *mut c_void) -> i32 {
         if results.is_null() {
             return INVALID_ARGUMENT;
         }
+        unregister_resource(results as usize, ResourceKind::Results);
         // Result pointers belong to this library and must be destroyed once.
         unsafe { drop(Box::from_raw(results.cast::<SearchResults>())) };
         OK
@@ -365,6 +517,42 @@ mod tests {
         );
         assert_eq!(airpulse_search_results_destroy(results), OK);
         assert_eq!(airpulse_search_index_destroy(index), OK);
+    }
+
+    #[test]
+    fn owner_cleanup_releases_registered_indexes_results_and_buffers() {
+        let owner_id = airpulse_search_owner_create();
+        let index = airpulse_search_index_create_for_owner(owner_id);
+        assert!(!index.is_null());
+        let buffer = airpulse_search_owner_allocate_buffer(owner_id, 16);
+        assert!(!buffer.is_null());
+
+        let records = encode(&[("song-1", "Café", "Artist", "Album")]);
+        assert_eq!(
+            airpulse_search_index_replace(index, records.as_ptr(), records.len()),
+            OK
+        );
+        let query = "café".as_bytes();
+        let mut results = std::ptr::null_mut();
+        assert_eq!(
+            airpulse_search_index_search(index, query.as_ptr(), query.len(), &mut results),
+            OK
+        );
+        assert!(!results.is_null());
+
+        let index_address = index as usize;
+        let results_address = results as usize;
+        let buffer_address = buffer as usize;
+        assert_eq!(airpulse_search_owner_destroy(owner_id), OK);
+
+        let resources = resources()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(!resources.contains_key(&index_address));
+        assert!(!resources.contains_key(&results_address));
+        assert!(!resources.contains_key(&buffer_address));
+        drop(resources);
+        assert_eq!(airpulse_search_owner_destroy(owner_id), OK);
     }
 
     #[test]

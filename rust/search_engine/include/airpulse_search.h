@@ -24,6 +24,16 @@ AirpulseSearchIndex *airpulse_search_index_create(void);
 int32_t airpulse_search_index_destroy(AirpulseSearchIndex *index);
 
 /*
+ * Owner-scoped resources can be reclaimed if their isolate exits
+ * unexpectedly.
+ */
+uint64_t airpulse_search_owner_create(void);
+AirpulseSearchIndex *airpulse_search_index_create_for_owner(uint64_t owner_id);
+void *airpulse_search_owner_allocate_buffer(uint64_t owner_id, size_t size);
+int32_t airpulse_search_owner_release_buffer(uint64_t owner_id, void *buffer);
+int32_t airpulse_search_owner_destroy(uint64_t owner_id);
+
+/*
  * Atomically replace the index using a little-endian binary payload:
  * u32 record count, then for every record four u32 byte lengths and their
  * UTF-8 bytes in order: id, title, artist, album.
