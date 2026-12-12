@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:developer' show log;
-import 'dart:typed_data';
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../../../domain/entities/song.dart';
 import '../../models/song_model.dart' as app_models;
+import '../../../core/debug/performance_metrics.dart';
 
 class LibraryLocalSource {
   final OnAudioQuery _audioQuery = OnAudioQuery();
@@ -177,6 +177,7 @@ class LibraryLocalSource {
   }
 
   Future<List<Song>> fetchSongs() async {
+    final stopwatch = AirPulsePerformanceMetrics.stopwatch();
     if (kIsWeb) return [];
     // on_audio_query y permission_handler no tienen soporte macOS
     if (Platform.isMacOS) return _fetchSongsMacOS();
@@ -190,15 +191,46 @@ class LibraryLocalSource {
           await Permission.storage.isGranted;
     }
     if (!hasPermission) {
+      AirPulsePerformanceMetrics.log(
+        'mediastore_fetch',
+        stopwatch: stopwatch,
+        songs: 0,
+        status: 'permission_denied',
+      );
       return [];
     }
+    final queryStopwatch = AirPulsePerformanceMetrics.stopwatch();
     final songs = await _audioQuery.querySongs(
       sortType: SongSortType.TITLE,
       orderType: OrderType.ASC_OR_SMALLER,
       uriType: UriType.EXTERNAL,
     );
+    AirPulsePerformanceMetrics.log(
+      'mediastore_query',
+      stopwatch: queryStopwatch,
+      count: songs.length,
+    );
+    final filterStopwatch = AirPulsePerformanceMetrics.stopwatch();
     final filtered = songs.where(_isRealMusic).toList();
-    return Future.wait(filtered.map(_mapToSong));
+    AirPulsePerformanceMetrics.log(
+      'library_song_filter',
+      stopwatch: filterStopwatch,
+      count: filtered.length,
+    );
+    final modelStopwatch = AirPulsePerformanceMetrics.stopwatch();
+    final result = await Future.wait(filtered.map(_mapToSong));
+    AirPulsePerformanceMetrics.log(
+      'library_song_models',
+      stopwatch: modelStopwatch,
+      songs: result.length,
+      concurrency: AirPulsePerformanceMetrics.maxArtworkConcurrency,
+    );
+    AirPulsePerformanceMetrics.log(
+      'mediastore_fetch',
+      stopwatch: stopwatch,
+      songs: result.length,
+    );
+    return result;
   }
 
   bool _isRealMusic(SongModel song) {
@@ -251,6 +283,11 @@ class LibraryLocalSource {
 
   Future<Song> _mapToSong(SongModel audioSong) async {
     String? artworkPath;
+    final artworkStopwatch = AirPulsePerformanceMetrics.stopwatch();
+    AirPulsePerformanceMetrics.beginArtworkQuery();
+    var artworkCreated = 0;
+    var artworkReused = 0;
+    var artworkErrors = 0;
     try {
       final Uint8List? bytes = await _audioQuery.queryArtwork(
         audioSong.id,
@@ -262,12 +299,27 @@ class LibraryLocalSource {
         final artFile = File('${cacheDir.path}/artwork_${audioSong.id}.jpg');
         if (!await artFile.exists()) {
           await artFile.writeAsBytes(bytes);
+          artworkCreated = 1;
+        } else {
+          artworkReused = 1;
         }
         artworkPath = artFile.path;
       }
     } catch (_) {
+      artworkErrors = 1;
       // Sin artwork disponible
+    } finally {
+      AirPulsePerformanceMetrics.endArtworkQuery();
     }
+    AirPulsePerformanceMetrics.log(
+      'library_artwork_query',
+      stopwatch: artworkStopwatch,
+      count: artworkPath == null ? 0 : 1,
+      created: artworkCreated,
+      reused: artworkReused,
+      errors: artworkErrors,
+      concurrency: AirPulsePerformanceMetrics.maxArtworkConcurrency,
+    );
     return app_models.SongModel(
       id: audioSong.id.toString(),
       title: audioSong.title,

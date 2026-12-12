@@ -7,6 +7,7 @@ import '../../domain/entities/album.dart';
 import '../../domain/entities/artist.dart';
 import '../../domain/entities/playlist.dart';
 import '../../services/library_service.dart';
+import '../../core/debug/performance_metrics.dart';
 
 class LibraryProvider extends ChangeNotifier {
   final LibraryService _libraryService;
@@ -99,6 +100,11 @@ class LibraryProvider extends ChangeNotifier {
 
   Future<void> _runLoadLoop() async {
     final generation = ++_loadGeneration;
+    final loadStopwatch = AirPulsePerformanceMetrics.stopwatch();
+    var permissionErrors = 0;
+    var songCount = 0;
+    var albumCount = 0;
+    var artistCount = 0;
     _isLoading = true;
     _cancelled = false;
     _error = null;
@@ -110,17 +116,43 @@ class LibraryProvider extends ChangeNotifier {
       _error = null;
       try {
         if (!_permissionsRequested) {
+          final permissionStopwatch = AirPulsePerformanceMetrics.stopwatch();
           _permissionsRequested = true;
           await _libraryService.requestPermissions();
+          AirPulsePerformanceMetrics.log(
+            'library_permission_request',
+            stopwatch: permissionStopwatch,
+          );
           if (_disposed || generation != _loadGeneration) break;
         }
+        final songsStopwatch = AirPulsePerformanceMetrics.stopwatch();
         final songs = await _libraryService.getAllSongs();
+        songCount = songs.length;
+        AirPulsePerformanceMetrics.log(
+          'library_songs_fetch',
+          stopwatch: songsStopwatch,
+          songs: songCount,
+        );
         if (_disposed || generation != _loadGeneration) break;
         _songs = songs;
+        final albumsStopwatch = AirPulsePerformanceMetrics.stopwatch();
         final albums = await _libraryService.getAllAlbums(_songs);
+        albumCount = albums.length;
+        AirPulsePerformanceMetrics.log(
+          'library_album_grouping',
+          stopwatch: albumsStopwatch,
+          albums: albumCount,
+        );
         if (_disposed || generation != _loadGeneration) break;
         _albums = albums;
+        final artistsStopwatch = AirPulsePerformanceMetrics.stopwatch();
         final artists = await _libraryService.getAllArtists(_songs);
+        artistCount = artists.length;
+        AirPulsePerformanceMetrics.log(
+          'library_artist_grouping',
+          stopwatch: artistsStopwatch,
+          artists: artistCount,
+        );
         if (_disposed || generation != _loadGeneration) break;
         _artists = artists;
         final playlists = await _libraryService.getAllPlaylists();
@@ -130,6 +162,7 @@ class LibraryProvider extends ChangeNotifier {
           _hasSuccessfulLoad = true;
         }
       } catch (e) {
+        permissionErrors++;
         if (!_disposed && generation == _loadGeneration) {
           _error = e.toString();
         }
@@ -139,6 +172,15 @@ class LibraryProvider extends ChangeNotifier {
     if (_disposed) {
       _cancelled = true;
       _isLoading = false;
+      AirPulsePerformanceMetrics.log(
+        'library_load',
+        stopwatch: loadStopwatch,
+        songs: songCount,
+        albums: albumCount,
+        artists: artistCount,
+        errors: permissionErrors,
+        status: permissionErrors == 0 ? 'success' : 'failed',
+      );
       _completePendingRefresh();
       _completePendingLoad();
       return;
@@ -172,7 +214,17 @@ class LibraryProvider extends ChangeNotifier {
 
   void setSearchQuery(String query) {
     if (_disposed) return;
+    final stopwatch = AirPulsePerformanceMetrics.stopwatch();
+    final searchedBefore = _songs.length;
     _searchQuery = query;
+    final resultCount = songs.length;
+    AirPulsePerformanceMetrics.log(
+      'library_search_filter',
+      stopwatch: stopwatch,
+      examined: searchedBefore,
+      results: resultCount,
+      status: 'success',
+    );
     notifyListeners();
   }
 

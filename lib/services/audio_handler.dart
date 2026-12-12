@@ -12,6 +12,7 @@ import '../domain/entities/album.dart';
 import '../domain/entities/artist.dart';
 import 'library_service.dart';
 import 'system_volume_service.dart';
+import '../core/debug/performance_metrics.dart';
 
 /// Handler que expone los controles del reproductor al sistema operativo:
 /// pantalla de bloqueo, notificación de reproducción, Bluetooth y auriculares.
@@ -250,7 +251,13 @@ class AirPulseAudioHandler extends BaseAudioHandler
       'artist/${Uri.encodeComponent(_stableKey(artist.songs, artist.name, artist.name))}';
 
   Future<void> _loadCatalog() async {
+    final stopwatch = AirPulsePerformanceMetrics.stopwatch();
     _catalogSongs = await _libraryService.getAllSongs();
+    AirPulsePerformanceMetrics.log(
+      'android_auto_get_all_songs',
+      stopwatch: stopwatch,
+      songs: _catalogSongs.length,
+    );
   }
 
   Future<MediaItem> _catalogSongItem(
@@ -284,10 +291,11 @@ class AirPulseAudioHandler extends BaseAudioHandler
     String parentMediaId, [
     Map<String, dynamic>? options,
   ]) async {
+    final stopwatch = AirPulsePerformanceMetrics.stopwatch();
     await _loadCatalog();
 
     if (parentMediaId == _rootMediaId) {
-      return const [
+      final items = const [
         MediaItem(
           id: _songsMediaId,
           title: 'Canciones',
@@ -307,15 +315,30 @@ class AirPulseAudioHandler extends BaseAudioHandler
           extras: {'type': 'category'},
         ),
       ];
+      AirPulsePerformanceMetrics.log(
+        'android_auto_get_children_root',
+        stopwatch: stopwatch,
+        results: items.length,
+      );
+      return items;
     }
 
     if (parentMediaId == _songsMediaId) {
-      return Future.wait(_catalogSongs.map((song) => _catalogSongItem(song)));
+      final items = await Future.wait(
+        _catalogSongs.map((song) => _catalogSongItem(song)),
+      );
+      AirPulsePerformanceMetrics.log(
+        'android_auto_get_children_songs',
+        stopwatch: stopwatch,
+        results: items.length,
+      );
+      return items;
     }
 
     if (parentMediaId == _albumsMediaId) {
+      final categoryStopwatch = AirPulsePerformanceMetrics.stopwatch();
       final albums = await _libraryService.getAllAlbums();
-      return Future.wait(
+      final items = await Future.wait(
         albums.map((album) async {
           final artUri = await _resolveArtUri(
             album.songs.isNotEmpty ? album.songs.first.artworkPath : null,
@@ -330,6 +353,13 @@ class AirPulseAudioHandler extends BaseAudioHandler
           );
         }),
       );
+      AirPulsePerformanceMetrics.log(
+        'android_auto_get_children_albums',
+        stopwatch: categoryStopwatch,
+        albums: albums.length,
+        results: items.length,
+      );
+      return items;
     }
 
     if (parentMediaId.startsWith('album/')) {
@@ -347,8 +377,9 @@ class AirPulseAudioHandler extends BaseAudioHandler
     }
 
     if (parentMediaId == _artistsMediaId) {
+      final categoryStopwatch = AirPulsePerformanceMetrics.stopwatch();
       final artists = await _libraryService.getAllArtists();
-      return Future.wait(
+      final items = await Future.wait(
         artists.map((artist) async {
           final artUri = await _resolveArtUri(
             artist.songs.isNotEmpty ? artist.songs.first.artworkPath : null,
@@ -362,6 +393,13 @@ class AirPulseAudioHandler extends BaseAudioHandler
           );
         }),
       );
+      AirPulsePerformanceMetrics.log(
+        'android_auto_get_children_artists',
+        stopwatch: categoryStopwatch,
+        artists: artists.length,
+        results: items.length,
+      );
+      return items;
     }
 
     if (parentMediaId.startsWith('artist/')) {
@@ -503,8 +541,18 @@ class AirPulseAudioHandler extends BaseAudioHandler
     String query, [
     Map<String, dynamic>? extras,
   ]) async {
+    final stopwatch = AirPulsePerformanceMetrics.stopwatch();
     final found = await _libraryService.searchSongs(query);
-    return Future.wait(found.map((song) => _catalogSongItem(song)));
+    final items = await Future.wait(
+      found.map((song) => _catalogSongItem(song)),
+    );
+    AirPulsePerformanceMetrics.log(
+      'android_auto_search',
+      stopwatch: stopwatch,
+      examined: found.length,
+      results: items.length,
+    );
+    return items;
   }
 
   @override
