@@ -131,9 +131,15 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
     }
 
     final commands = _commands;
+    final initialization = _initialization;
     try {
       if (commands != null) {
         await _request('close');
+      } else if (initialization != null) {
+        await initialization.then<void>(
+          (_) {},
+          onError: (Object _, StackTrace __) {},
+        );
       }
     } finally {
       _isolate?.kill(priority: Isolate.immediate);

@@ -307,6 +307,19 @@ void main() {
     },
   );
 
+  test('waits for a pending isolate startup when closing', () async {
+    final engine = FfiLibrarySearchEngine(
+      libraryPath: '/invalid/airpulse_search_library',
+    );
+    final initialization = engine.initialize();
+
+    await engine.close();
+    await expectLater(
+      initialization,
+      throwsA(isA<LibrarySearchFfiException>()),
+    );
+  });
+
   test(
     'allocates a pointer-sized result slot and performs a native search',
     () async {
