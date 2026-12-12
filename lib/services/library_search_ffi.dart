@@ -5,6 +5,8 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:ffi/ffi.dart';
+
 import '../domain/entities/song.dart';
 import 'library_search_service.dart';
 
@@ -21,6 +23,8 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
   SendPort? _commands;
   StreamSubscription<dynamic>? _responseSubscription;
   Completer<SendPort>? _readyCompleter;
+  Future<void>? _initialization;
+  Future<void>? _closeFuture;
   int _nextRequestId = 0;
   bool _closed = false;
   Duration? _lastIndexDuration;
@@ -40,13 +44,21 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
   Future<void> initialize() async {
     _ensureOpen();
     if (_commands != null) return;
+    final initialization = _initialization;
+    if (initialization != null) return initialization;
 
+    final pendingInitialization = _initialize();
+    _initialization = pendingInitialization;
+    return pendingInitialization;
+  }
+
+  Future<void> _initialize() async {
     final ready = Completer<SendPort>();
     _readyCompleter = ready;
     _responseSubscription ??= _responses.listen(
       _handleResponse,
       onError: (Object error, StackTrace stackTrace) {
-        _failPending(LibrarySearchFfiException('$error\n$stackTrace'));
+        _handleResponse(<Object?>[error, stackTrace]);
       },
     );
 
@@ -61,9 +73,15 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
         onExit: _responses.sendPort,
         errorsAreFatal: true,
       );
+      if (_closed) {
+        _isolate?.kill(priority: Isolate.immediate);
+        _isolate = null;
+        throw const LibrarySearchFfiException('The FFI engine was closed.');
+      }
       _commands = await ready.future.timeout(const Duration(seconds: 15));
       await _request('initialize');
     } catch (_) {
+      _closed = true;
       _isolate?.kill(priority: Isolate.immediate);
       _isolate = null;
       _commands = null;
@@ -93,49 +111,53 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine {
   }
 
   @override
-  Future<void> close() async {
-    if (_closed) return;
+  Future<void> close() => _closeFuture ??= _close();
+
+  Future<void> _close() async {
     _closed = true;
+    final closedError = const LibrarySearchFfiException(
+      'The FFI isolate was closed.',
+    );
+    final ready = _readyCompleter;
+    if (ready != null &&
+        !ready.isCompleted &&
+        _commands == null &&
+        _isolate != null) {
+      ready.completeError(closedError);
+    }
+
     final commands = _commands;
-    if (commands != null) {
-      try {
+    try {
+      if (commands != null) {
         await _request('close');
-      } finally {
-        _isolate?.kill(priority: Isolate.immediate);
-        _isolate = null;
-        _commands = null;
-        await _responseSubscription?.cancel();
-        _responseSubscription = null;
-        _responses.close();
       }
-    } else {
+    } finally {
       _isolate?.kill(priority: Isolate.immediate);
       _isolate = null;
+      _commands = null;
       await _responseSubscription?.cancel();
       _responseSubscription = null;
       _responses.close();
+      _failPending(closedError);
     }
-    _failPending(
-      const LibrarySearchFfiException('The FFI isolate was closed.'),
-    );
   }
 
   void _handleResponse(dynamic message) {
     if (message == null) {
+      final ready = _readyCompleter;
+      if (ready != null && !ready.isCompleted) {
+        ready.completeError(
+          const LibrarySearchFfiException(
+            'The FFI isolate exited before becoming ready.',
+          ),
+        );
+      }
       _commands = null;
       _isolate = null;
       if (_pending.isNotEmpty) {
         _failPending(
           const LibrarySearchFfiException(
             'The FFI isolate exited unexpectedly.',
-          ),
-        );
-      }
-      final ready = _readyCompleter;
-      if (ready != null && !ready.isCompleted && _isolate != null) {
-        ready.completeError(
-          const LibrarySearchFfiException(
-            'The FFI isolate exited before becoming ready.',
           ),
         );
       }
@@ -296,8 +318,9 @@ void _librarySearchWorker(Map<String, Object?> configuration) {
           break;
         case 'close':
           if (index != null) {
-            bindings.destroyIndex(index!);
+            final closingIndex = index!;
             index = null;
+            bindings.destroyIndex(closingIndex);
           }
           replyTo.send(<Object?>[
             id,
@@ -329,6 +352,7 @@ void _librarySearchWorker(Map<String, Object?> configuration) {
         id,
         <String, Object?>{'ok': false, 'error': '$error\n$stackTrace'},
       ]);
+      if (operation == 'close') commands.close();
     }
   });
   replyTo.send(commands.sendPort);
@@ -435,64 +459,69 @@ class _RustSearchBindings {
   List<String> search(Pointer<Void> index, List<int> query) {
     final queryBytes = Uint8List.fromList(query);
     final queryPointer = _allocate(queryBytes);
-    final resultPointerPointer = _allocatePointer();
-    Pointer<Void> results = nullptr;
     try {
-      final stopwatch = Stopwatch()..start();
-      final status = _search(
-        index,
-        queryPointer.cast<Uint8>(),
-        queryBytes.length,
-        resultPointerPointer.cast<Pointer<Void>>(),
-      );
-      stopwatch.stop();
-      lastFfiCallDuration = stopwatch.elapsed;
-      if (status != 0) _throwStatus('search', status);
-      results = resultPointerPointer.cast<Pointer<Void>>().value;
-      if (results == nullptr) {
-        throw const LibrarySearchFfiException(
-          'Rust returned a null result handle.',
-        );
-      }
-      final count = _resultCount(results);
-      if (count < 0 || count > 1000000) {
-        throw const LibrarySearchFfiException(
-          'Rust returned an invalid count.',
-        );
-      }
-      final ids = <String>[];
-      for (var position = 0; position < count; position++) {
-        final idLength = _allocateSize();
-        try {
-          final idPointer = _resultIdAt(
-            results,
-            position,
-            idLength.cast<IntPtr>(),
-          );
-          final length = idLength.cast<IntPtr>().value;
-          if (idPointer == nullptr || length < 0 || length > 16 * 1024 * 1024) {
-            throw const LibrarySearchFfiException(
-              'Rust returned an invalid ID.',
-            );
-          }
-          ids.add(
-            utf8.decode(idPointer.asTypedList(length), allowMalformed: false),
-          );
-        } finally {
-          _free(idLength);
-        }
-      }
-      return ids;
-    } finally {
+      final resultPointerPointer = _allocatePointer();
+      Pointer<Void> results = nullptr;
       try {
-        if (results != nullptr) {
-          final status = _destroyResults(results);
-          if (status != 0) _throwStatus('destroy results', status);
+        final stopwatch = Stopwatch()..start();
+        final status = _search(
+          index,
+          queryPointer.cast<Uint8>(),
+          queryBytes.length,
+          resultPointerPointer,
+        );
+        stopwatch.stop();
+        lastFfiCallDuration = stopwatch.elapsed;
+        if (status != 0) _throwStatus('search', status);
+        results = resultPointerPointer.value;
+        if (results == nullptr) {
+          throw const LibrarySearchFfiException(
+            'Rust returned a null result handle.',
+          );
         }
+        final count = _resultCount(results);
+        if (count < 0 || count > 1000000) {
+          throw const LibrarySearchFfiException(
+            'Rust returned an invalid count.',
+          );
+        }
+        final ids = <String>[];
+        for (var position = 0; position < count; position++) {
+          final idLength = _allocateSize();
+          try {
+            final idPointer = _resultIdAt(
+              results,
+              position,
+              idLength.cast<IntPtr>(),
+            );
+            final length = idLength.cast<IntPtr>().value;
+            if (idPointer == nullptr ||
+                length < 0 ||
+                length > 16 * 1024 * 1024) {
+              throw const LibrarySearchFfiException(
+                'Rust returned an invalid ID.',
+              );
+            }
+            ids.add(
+              utf8.decode(idPointer.asTypedList(length), allowMalformed: false),
+            );
+          } finally {
+            _free(idLength);
+          }
+        }
+        return ids;
       } finally {
-        _free(resultPointerPointer);
-        _free(queryPointer);
+        try {
+          if (results != nullptr) {
+            final status = _destroyResults(results);
+            if (status != 0) _throwStatus('destroy results', status);
+          }
+        } finally {
+          calloc.free(resultPointerPointer);
+        }
       }
+    } finally {
+      _free(queryPointer);
     }
   }
 
@@ -507,11 +536,7 @@ class _RustSearchBindings {
     return pointer;
   }
 
-  Pointer<Void> _allocatePointer() {
-    final pointer = _allocate(Uint8List(0));
-    pointer.cast<Pointer<Void>>().value = nullptr;
-    return pointer;
-  }
+  Pointer<Pointer<Void>> _allocatePointer() => calloc<Pointer<Void>>();
 
   Pointer<Void> _allocateSize() {
     final pointer = _malloc(sizeOf<IntPtr>());

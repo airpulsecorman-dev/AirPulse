@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi';
 
 import 'package:airpulse/domain/entities/album.dart';
 import 'package:airpulse/domain/entities/artist.dart';
@@ -292,21 +293,76 @@ void main() {
   );
 
   test(
-    'keeps one native index in its dedicated isolate and releases it on close',
+    'reports an initialization error if the worker exits before ready',
     () async {
+      final engine = FfiLibrarySearchEngine(
+        libraryPath: '/invalid/airpulse_search_library',
+      );
+
+      await expectLater(
+        engine.initialize().timeout(const Duration(seconds: 5)),
+        throwsA(isA<LibrarySearchFfiException>()),
+      );
+      await engine.close();
+    },
+  );
+
+  test(
+    'allocates a pointer-sized result slot and performs a native search',
+    () async {
+      expect(sizeOf<Pointer<Void>>(), anyOf(4, 8));
       final engine = FfiLibrarySearchEngine(libraryPath: _rustLibraryPath);
-      final songs = [
+      addTearDown(engine.close);
+      await engine.initialize();
+      await engine.updateIndex([
         _song('first', title: 'Café Song'),
         _song('second', artist: 'Unicode 東京'),
-      ];
+      ]);
 
-      await engine.initialize();
-      await engine.updateIndex(songs);
       expect(await engine.searchIds('café'), ['first']);
       expect(await engine.searchIds('東京'), ['second']);
+      expect(await engine.searchIds('missing'), isEmpty);
       expect(await engine.searchIds(''), ['first', 'second']);
+    },
+    skip: _rustLibraryPath.isEmpty
+        ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'
+        : false,
+  );
+
+  test(
+    'surfaces native search errors and keeps the index usable',
+    () async {
+      final engine = FfiLibrarySearchEngine(libraryPath: _rustLibraryPath);
+      addTearDown(engine.close);
+      await engine.initialize();
+      await engine.updateIndex([_song('one', title: 'Searchable')]);
+
+      await expectLater(
+        engine.searchIds('q' * (1024 * 1024 + 1)),
+        throwsA(isA<LibrarySearchFfiException>()),
+      );
+      expect(await engine.searchIds('searchable'), ['one']);
+    },
+    skip: _rustLibraryPath.isEmpty
+        ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'
+        : false,
+  );
+
+  test(
+    'destroys the native index and settles pending work before close completes',
+    () async {
+      final engine = FfiLibrarySearchEngine(libraryPath: _rustLibraryPath);
+      await engine.initialize();
+      await engine.updateIndex([_song('one', title: 'Searchable')]);
+
+      final pendingSearch = engine.searchIds('searchable');
       await engine.close();
-      await expectLater(engine.searchIds('café'), throwsA(isA<StateError>()));
+      expect(await pendingSearch, ['one']);
+      await engine.close();
+      await expectLater(
+        engine.searchIds('searchable'),
+        throwsA(isA<StateError>()),
+      );
     },
     skip: _rustLibraryPath.isEmpty
         ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'
