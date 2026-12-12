@@ -251,13 +251,17 @@ class AirPulseAudioHandler extends BaseAudioHandler
       'artist/${Uri.encodeComponent(_stableKey(artist.songs, artist.name, artist.name))}';
 
   Future<void> _loadCatalog() async {
-    final stopwatch = AirPulsePerformanceMetrics.stopwatch();
+    final stopwatch = AirPulsePerformanceMetrics.isEnabled
+        ? AirPulsePerformanceMetrics.stopwatch()
+        : null;
     _catalogSongs = await _libraryService.getAllSongs();
-    AirPulsePerformanceMetrics.log(
-      'android_auto_get_all_songs',
-      stopwatch: stopwatch,
-      songs: _catalogSongs.length,
-    );
+    if (AirPulsePerformanceMetrics.isEnabled) {
+      AirPulsePerformanceMetrics.log(
+        'android_auto_get_all_songs',
+        stopwatch: stopwatch,
+        songs: _catalogSongs.length,
+      );
+    }
   }
 
   Future<MediaItem> _catalogSongItem(
@@ -291,7 +295,9 @@ class AirPulseAudioHandler extends BaseAudioHandler
     String parentMediaId, [
     Map<String, dynamic>? options,
   ]) async {
-    final stopwatch = AirPulsePerformanceMetrics.stopwatch();
+    final stopwatch = AirPulsePerformanceMetrics.isEnabled
+        ? AirPulsePerformanceMetrics.stopwatch()
+        : null;
     await _loadCatalog();
 
     if (parentMediaId == _rootMediaId) {
@@ -315,11 +321,13 @@ class AirPulseAudioHandler extends BaseAudioHandler
           extras: {'type': 'category'},
         ),
       ];
-      AirPulsePerformanceMetrics.log(
-        'android_auto_get_children_root',
-        stopwatch: stopwatch,
-        results: items.length,
-      );
+      if (AirPulsePerformanceMetrics.isEnabled) {
+        AirPulsePerformanceMetrics.log(
+          'android_auto_get_children_root',
+          stopwatch: stopwatch,
+          results: items.length,
+        );
+      }
       return items;
     }
 
@@ -327,16 +335,20 @@ class AirPulseAudioHandler extends BaseAudioHandler
       final items = await Future.wait(
         _catalogSongs.map((song) => _catalogSongItem(song)),
       );
-      AirPulsePerformanceMetrics.log(
-        'android_auto_get_children_songs',
-        stopwatch: stopwatch,
-        results: items.length,
-      );
+      if (AirPulsePerformanceMetrics.isEnabled) {
+        AirPulsePerformanceMetrics.log(
+          'android_auto_get_children_songs',
+          stopwatch: stopwatch,
+          results: items.length,
+        );
+      }
       return items;
     }
 
     if (parentMediaId == _albumsMediaId) {
-      final categoryStopwatch = AirPulsePerformanceMetrics.stopwatch();
+      final categoryStopwatch = AirPulsePerformanceMetrics.isEnabled
+          ? AirPulsePerformanceMetrics.stopwatch()
+          : null;
       final albums = await _libraryService.getAllAlbums();
       final items = await Future.wait(
         albums.map((album) async {
@@ -353,12 +365,14 @@ class AirPulseAudioHandler extends BaseAudioHandler
           );
         }),
       );
-      AirPulsePerformanceMetrics.log(
-        'android_auto_get_children_albums',
-        stopwatch: categoryStopwatch,
-        albums: albums.length,
-        results: items.length,
-      );
+      if (AirPulsePerformanceMetrics.isEnabled) {
+        AirPulsePerformanceMetrics.log(
+          'android_auto_get_children_albums',
+          stopwatch: categoryStopwatch,
+          albums: albums.length,
+          results: items.length,
+        );
+      }
       return items;
     }
 
@@ -377,7 +391,9 @@ class AirPulseAudioHandler extends BaseAudioHandler
     }
 
     if (parentMediaId == _artistsMediaId) {
-      final categoryStopwatch = AirPulsePerformanceMetrics.stopwatch();
+      final categoryStopwatch = AirPulsePerformanceMetrics.isEnabled
+          ? AirPulsePerformanceMetrics.stopwatch()
+          : null;
       final artists = await _libraryService.getAllArtists();
       final items = await Future.wait(
         artists.map((artist) async {
@@ -393,12 +409,14 @@ class AirPulseAudioHandler extends BaseAudioHandler
           );
         }),
       );
-      AirPulsePerformanceMetrics.log(
-        'android_auto_get_children_artists',
-        stopwatch: categoryStopwatch,
-        artists: artists.length,
-        results: items.length,
-      );
+      if (AirPulsePerformanceMetrics.isEnabled) {
+        AirPulsePerformanceMetrics.log(
+          'android_auto_get_children_artists',
+          stopwatch: categoryStopwatch,
+          artists: artists.length,
+          results: items.length,
+        );
+      }
       return items;
     }
 
@@ -541,17 +559,21 @@ class AirPulseAudioHandler extends BaseAudioHandler
     String query, [
     Map<String, dynamic>? extras,
   ]) async {
-    final stopwatch = AirPulsePerformanceMetrics.stopwatch();
+    final stopwatch = AirPulsePerformanceMetrics.isEnabled
+        ? AirPulsePerformanceMetrics.stopwatch()
+        : null;
     final found = await _libraryService.searchSongs(query);
     final items = await Future.wait(
       found.map((song) => _catalogSongItem(song)),
     );
-    AirPulsePerformanceMetrics.log(
-      'android_auto_search',
-      stopwatch: stopwatch,
-      examined: found.length,
-      results: items.length,
-    );
+    if (AirPulsePerformanceMetrics.isEnabled) {
+      AirPulsePerformanceMetrics.log(
+        'android_auto_search',
+        stopwatch: stopwatch,
+        examined: found.length,
+        results: items.length,
+      );
+    }
     return items;
   }
 

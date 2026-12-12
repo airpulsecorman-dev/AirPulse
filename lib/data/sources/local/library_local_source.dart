@@ -177,7 +177,9 @@ class LibraryLocalSource {
   }
 
   Future<List<Song>> fetchSongs() async {
-    final stopwatch = AirPulsePerformanceMetrics.stopwatch();
+    final stopwatch = AirPulsePerformanceMetrics.isEnabled
+        ? AirPulsePerformanceMetrics.stopwatch()
+        : null;
     if (kIsWeb) return [];
     // on_audio_query y permission_handler no tienen soporte macOS
     if (Platform.isMacOS) return _fetchSongsMacOS();
@@ -191,45 +193,59 @@ class LibraryLocalSource {
           await Permission.storage.isGranted;
     }
     if (!hasPermission) {
-      AirPulsePerformanceMetrics.log(
-        'mediastore_fetch',
-        stopwatch: stopwatch,
-        songs: 0,
-        status: 'permission_denied',
-      );
+      if (AirPulsePerformanceMetrics.isEnabled) {
+        AirPulsePerformanceMetrics.log(
+          'mediastore_fetch',
+          stopwatch: stopwatch,
+          songs: 0,
+          status: 'permission_denied',
+        );
+      }
       return [];
     }
-    final queryStopwatch = AirPulsePerformanceMetrics.stopwatch();
+    final queryStopwatch = AirPulsePerformanceMetrics.isEnabled
+        ? AirPulsePerformanceMetrics.stopwatch()
+        : null;
     final songs = await _audioQuery.querySongs(
       sortType: SongSortType.TITLE,
       orderType: OrderType.ASC_OR_SMALLER,
       uriType: UriType.EXTERNAL,
     );
-    AirPulsePerformanceMetrics.log(
-      'mediastore_query',
-      stopwatch: queryStopwatch,
-      count: songs.length,
-    );
-    final filterStopwatch = AirPulsePerformanceMetrics.stopwatch();
+    if (AirPulsePerformanceMetrics.isEnabled) {
+      AirPulsePerformanceMetrics.log(
+        'mediastore_query',
+        stopwatch: queryStopwatch,
+        count: songs.length,
+      );
+    }
+    final filterStopwatch = AirPulsePerformanceMetrics.isEnabled
+        ? AirPulsePerformanceMetrics.stopwatch()
+        : null;
     final filtered = songs.where(_isRealMusic).toList();
-    AirPulsePerformanceMetrics.log(
-      'library_song_filter',
-      stopwatch: filterStopwatch,
-      count: filtered.length,
-    );
-    final modelStopwatch = AirPulsePerformanceMetrics.stopwatch();
+    if (AirPulsePerformanceMetrics.isEnabled) {
+      AirPulsePerformanceMetrics.log(
+        'library_song_filter',
+        stopwatch: filterStopwatch,
+        count: filtered.length,
+      );
+    }
+    final modelStopwatch = AirPulsePerformanceMetrics.isEnabled
+        ? AirPulsePerformanceMetrics.stopwatch()
+        : null;
     final result = await Future.wait(filtered.map(_mapToSong));
-    AirPulsePerformanceMetrics.log(
-      'library_song_models',
-      stopwatch: modelStopwatch,
-      songs: result.length,
-      concurrency: AirPulsePerformanceMetrics.maxArtworkConcurrency,
-    );
-    AirPulsePerformanceMetrics.log(
-      'mediastore_fetch',
-      stopwatch: stopwatch,
-      songs: result.length,
-    );
+    if (AirPulsePerformanceMetrics.isEnabled) {
+      AirPulsePerformanceMetrics.log(
+        'library_song_models',
+        stopwatch: modelStopwatch,
+        songs: result.length,
+        concurrency: AirPulsePerformanceMetrics.maxArtworkConcurrency,
+      );
+      AirPulsePerformanceMetrics.log(
+        'mediastore_fetch',
+        stopwatch: stopwatch,
+        songs: result.length,
+      );
+    }
     return result;
   }
 
@@ -283,8 +299,12 @@ class LibraryLocalSource {
 
   Future<Song> _mapToSong(SongModel audioSong) async {
     String? artworkPath;
-    final artworkStopwatch = AirPulsePerformanceMetrics.stopwatch();
-    AirPulsePerformanceMetrics.beginArtworkQuery();
+    final artworkStopwatch = AirPulsePerformanceMetrics.isEnabled
+        ? AirPulsePerformanceMetrics.stopwatch()
+        : null;
+    if (AirPulsePerformanceMetrics.isEnabled) {
+      AirPulsePerformanceMetrics.beginArtworkQuery();
+    }
     var artworkCreated = 0;
     var artworkReused = 0;
     var artworkErrors = 0;
@@ -299,27 +319,31 @@ class LibraryLocalSource {
         final artFile = File('${cacheDir.path}/artwork_${audioSong.id}.jpg');
         if (!await artFile.exists()) {
           await artFile.writeAsBytes(bytes);
-          artworkCreated = 1;
+          if (AirPulsePerformanceMetrics.isEnabled) artworkCreated = 1;
         } else {
-          artworkReused = 1;
+          if (AirPulsePerformanceMetrics.isEnabled) artworkReused = 1;
         }
         artworkPath = artFile.path;
       }
     } catch (_) {
-      artworkErrors = 1;
+      if (AirPulsePerformanceMetrics.isEnabled) artworkErrors = 1;
       // Sin artwork disponible
     } finally {
-      AirPulsePerformanceMetrics.endArtworkQuery();
+      if (AirPulsePerformanceMetrics.isEnabled) {
+        AirPulsePerformanceMetrics.endArtworkQuery();
+      }
     }
-    AirPulsePerformanceMetrics.log(
-      'library_artwork_query',
-      stopwatch: artworkStopwatch,
-      count: artworkPath == null ? 0 : 1,
-      created: artworkCreated,
-      reused: artworkReused,
-      errors: artworkErrors,
-      concurrency: AirPulsePerformanceMetrics.maxArtworkConcurrency,
-    );
+    if (AirPulsePerformanceMetrics.isEnabled) {
+      AirPulsePerformanceMetrics.log(
+        'library_artwork_query',
+        stopwatch: artworkStopwatch,
+        count: artworkPath == null ? 0 : 1,
+        created: artworkCreated,
+        reused: artworkReused,
+        errors: artworkErrors,
+        concurrency: AirPulsePerformanceMetrics.maxArtworkConcurrency,
+      );
+    }
     return app_models.SongModel(
       id: audioSong.id.toString(),
       title: audioSong.title,

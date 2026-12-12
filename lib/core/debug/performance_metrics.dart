@@ -3,6 +3,8 @@ import 'dart:developer' as developer;
 import 'package:flutter/foundation.dart';
 
 class AirPulsePerformanceMetrics {
+  static const bool isEnabled = kDebugMode || kProfileMode;
+
   static int _activeArtworkQueries = 0;
   static int _maxArtworkConcurrency = 0;
 
@@ -14,6 +16,7 @@ class AirPulsePerformanceMetrics {
   static Stopwatch stopwatch() => Stopwatch()..start();
 
   static void beginArtworkQuery() {
+    if (!isEnabled) return;
     _activeArtworkQueries++;
     if (_activeArtworkQueries > _maxArtworkConcurrency) {
       _maxArtworkConcurrency = _activeArtworkQueries;
@@ -21,6 +24,7 @@ class AirPulsePerformanceMetrics {
   }
 
   static void endArtworkQuery() {
+    if (!isEnabled) return;
     if (_activeArtworkQueries > 0) _activeArtworkQueries--;
   }
 
@@ -41,6 +45,7 @@ class AirPulsePerformanceMetrics {
     int? concurrency,
     String status = 'success',
   }) {
+    if (!isEnabled) return;
     final fields = <String>[
       '[AIRPULSE_PERF]',
       'operation=$operation',
