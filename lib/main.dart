@@ -37,7 +37,7 @@ Future<void> main() async {
       androidNotificationIcon: 'mipmap/ic_launcher',
       androidShowNotificationBadge: true,
       androidNotificationOngoing: true,
-      androidStopForegroundOnPause: true,
+      androidStopForegroundOnPause: false,
       notificationColor: AppColors.backgroundNotification,
     ),
   );
