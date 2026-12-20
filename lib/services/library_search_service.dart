@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../domain/entities/song.dart';
+import 'library_catalog_shadow.dart';
 import 'library_search_ffi_stub.dart'
     if (dart.library.ffi) 'library_search_ffi.dart'
     as native_search;
@@ -99,7 +100,23 @@ class LibrarySearchService {
   bool _fallbackInitialized = false;
   bool _closed = false;
 
+  bool get supportsShadowCatalog => _nativeEngine is LibraryCatalogShadowEngine;
+
   Future<void> initialize() => _serialize(_ensureInitialized);
+
+  Future<CatalogSyncResult> synchronizeShadowCatalog(
+    List<CatalogTrack> tracks,
+  ) => _runCatalog((engine) => engine.synchronizeCatalog(tracks));
+
+  Future<int> shadowCatalogCount() =>
+      _runCatalog((engine) => engine.getCatalogTrackCount());
+
+  Future<List<CatalogTrackEntry>> shadowCatalogTracks() =>
+      _runCatalog((engine) => engine.getAllCatalogTracks());
+
+  Future<CatalogTrackEntry?> resolveShadowCatalogSource(
+    CatalogSourceId sourceId,
+  ) => _runCatalog((engine) => engine.getCatalogTrackBySource(sourceId));
 
   Future<void> updateIndex(List<Song> songs) {
     return _serialize(() async {
@@ -179,6 +196,19 @@ class LibrarySearchService {
     await _fallbackEngine.initialize();
     _fallbackInitialized = true;
   }
+
+  Future<T> _runCatalog<T>(
+    Future<T> Function(LibraryCatalogShadowEngine engine) operation,
+  ) => _serialize(() async {
+    _ensureOpen();
+    await _ensureInitialized();
+    final engine = _nativeEngine;
+    if (engine case final LibraryCatalogShadowEngine catalogEngine) {
+      await catalogEngine.initializeCatalog();
+      return operation(catalogEngine);
+    }
+    throw StateError('The native engine does not support a shadow catalog.');
+  });
 
   Future<void> _useFallback(
     String operation,

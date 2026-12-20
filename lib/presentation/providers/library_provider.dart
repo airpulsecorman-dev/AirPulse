@@ -9,6 +9,7 @@ import '../../domain/entities/artist.dart';
 import '../../domain/entities/playlist.dart';
 import '../../services/library_service.dart';
 import '../../services/library_search_service.dart';
+import '../../services/library_catalog_shadow.dart';
 import '../../core/debug/performance_metrics.dart';
 
 class LibraryProvider extends ChangeNotifier {
@@ -168,6 +169,7 @@ class LibraryProvider extends ChangeNotifier {
           _rebuildSongLookup();
           _refreshSearchResults();
           if (catalogChanged) _synchronizeSearchIndex(indexChanged);
+          _scheduleCatalogShadowSync(songs);
         } else if (_searchIndexDirty) {
           _scheduleSearchIndexUpdate();
         }
@@ -427,7 +429,84 @@ class LibraryProvider extends ChangeNotifier {
     _rebuildSongLookup();
     _refreshSearchResults();
     _synchronizeSearchIndex(indexChanged);
+    _scheduleCatalogShadowSync(songs);
     notifyListeners();
+  }
+
+  void _scheduleCatalogShadowSync(List<Song> songs) {
+    if (!_searchService.supportsShadowCatalog) return;
+    final tracks = songs.map(_toCatalogTrack).toList(growable: false);
+    unawaited(
+      _searchService
+          .synchronizeShadowCatalog(tracks)
+          .then<void>((result) {
+            debugPrint(
+              'LibraryProvider: Rust shadow catalog count=${tracks.length}, '
+              'inserted=${result.inserted}, updated=${result.updated}, '
+              'removed=${result.removed}.',
+            );
+          })
+          .catchError((Object error, StackTrace stackTrace) {
+            debugPrint(
+              'LibraryProvider: Rust shadow catalog sync failed: '
+              '$error\n$stackTrace',
+            );
+          }),
+    );
+  }
+
+  CatalogTrack _toCatalogTrack(Song song) {
+    final CatalogSourceId sourceId;
+    final List<CatalogSourceId> aliases;
+    if (_filePickerSongs.containsKey(song.id)) {
+      sourceId = CatalogSourceId(
+        kind: CatalogSourceKind.filePicker,
+        value: song.id,
+      );
+      aliases = [
+        CatalogSourceId(
+          kind: CatalogSourceKind.filePicker,
+          value: song.filePath,
+        ),
+      ];
+    } else if (defaultTargetPlatform == TargetPlatform.android) {
+      sourceId = CatalogSourceId(
+        kind: CatalogSourceKind.androidMediaStore,
+        value: song.id,
+      );
+      aliases = [
+        CatalogSourceId(
+          kind: CatalogSourceKind.androidMediaStore,
+          value: song.filePath,
+        ),
+      ];
+    } else if (defaultTargetPlatform == TargetPlatform.macOS) {
+      sourceId = CatalogSourceId(
+        kind: CatalogSourceKind.macOSFile,
+        value: song.filePath,
+      );
+      aliases = [
+        CatalogSourceId(kind: CatalogSourceKind.macOSFile, value: song.id),
+      ];
+    } else {
+      sourceId = CatalogSourceId(kind: CatalogSourceKind.other, value: song.id);
+      aliases = [
+        CatalogSourceId(kind: CatalogSourceKind.other, value: song.filePath),
+      ];
+    }
+
+    return CatalogTrack(
+      sourceId: sourceId,
+      aliases: aliases,
+      title: song.title,
+      artist: song.artist,
+      album: song.album,
+      fileReference: song.filePath,
+      durationMilliseconds: song.duration.inMilliseconds,
+      artworkReference: song.artworkPath,
+      trackNumber: song.trackNumber,
+      dateAdded: song.dateAdded,
+    );
   }
 
   void _synchronizeSearchIndex(bool indexChanged) {

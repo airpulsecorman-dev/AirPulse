@@ -5,13 +5,25 @@ use std::str;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
+pub mod catalog;
+
+pub use catalog::{
+    Catalog, CatalogError, CatalogSyncResult, NewTrack, SourceId, SourceKind, Track, TrackId,
+    TrackMetadata, TrackSource,
+};
+
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = 1;
 const INVALID_UTF8: i32 = 2;
 const MALFORMED_INPUT: i32 = 3;
 const PANIC: i32 = 4;
 const CALLBACK_FAILED: i32 = 5;
+const CATALOG_ALREADY_EXISTS: i32 = 6;
+const CATALOG_NOT_FOUND: i32 = 7;
+const CATALOG_DUPLICATE_SOURCE: i32 = 8;
+const CATALOG_INVALID_SOURCE: i32 = 9;
 const MAX_INDEX_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CATALOG_BYTES: usize = 256 * 1024 * 1024;
 const MAX_QUERY_BYTES: usize = 1024 * 1024;
 const MAX_RECORDS: usize = 1_000_000;
 
@@ -49,6 +61,7 @@ fn callback_is_active_for(owner_id: u64) -> bool {
 enum ResourceKind {
     Index,
     Results,
+    Catalog,
 }
 
 struct Registry {
@@ -151,6 +164,7 @@ struct RegisteredResource {
 enum ResourceValue {
     Index(RwLock<SearchIndex>),
     Results(SearchResults),
+    Catalog(Mutex<Catalog>),
 }
 
 struct ResourceLease {
@@ -289,11 +303,7 @@ fn create_index_for_owner(owner_id: u64) -> u64 {
     .unwrap_or(0)
 }
 
-fn copy_input(
-    len: usize,
-    owner_id: u64,
-    callback: Option<CopyIntoBuffer>,
-) -> Result<Vec<u8>, i32> {
+fn copy_input(len: usize, owner_id: u64, callback: Option<CopyIntoBuffer>) -> Result<Vec<u8>, i32> {
     let Some(callback) = callback else {
         return Err(INVALID_ARGUMENT);
     };
@@ -319,6 +329,186 @@ fn take_string(bytes: &[u8], offset: &mut usize) -> Result<String, i32> {
     *offset = end;
     let value = str::from_utf8(field).map_err(|_| INVALID_UTF8)?;
     Ok(value.to_owned())
+}
+
+fn take_i64(bytes: &[u8], offset: &mut usize) -> Result<i64, i32> {
+    let end = offset.checked_add(8).ok_or(MALFORMED_INPUT)?;
+    let field = bytes.get(*offset..end).ok_or(MALFORMED_INPUT)?;
+    *offset = end;
+    Ok(i64::from_le_bytes(
+        field.try_into().map_err(|_| MALFORMED_INPUT)?,
+    ))
+}
+
+fn take_optional_string(bytes: &[u8], offset: &mut usize) -> Result<Option<String>, i32> {
+    match bytes.get(*offset).copied() {
+        Some(0) => {
+            *offset += 1;
+            Ok(None)
+        }
+        Some(1) => {
+            *offset += 1;
+            take_string(bytes, offset).map(Some)
+        }
+        _ => Err(MALFORMED_INPUT),
+    }
+}
+
+fn take_optional_i64(bytes: &[u8], offset: &mut usize) -> Result<Option<i64>, i32> {
+    match bytes.get(*offset).copied() {
+        Some(0) => {
+            *offset += 1;
+            Ok(None)
+        }
+        Some(1) => {
+            *offset += 1;
+            take_i64(bytes, offset).map(Some)
+        }
+        _ => Err(MALFORMED_INPUT),
+    }
+}
+
+fn take_source_id(bytes: &[u8], offset: &mut usize) -> Result<SourceId, i32> {
+    let kind = SourceKind::try_from(
+        u32::try_from(take_u32(bytes, offset)?).map_err(|_| INVALID_ARGUMENT)?,
+    )
+    .map_err(|_| CATALOG_INVALID_SOURCE)?;
+    let value = take_string(bytes, offset)?;
+    Ok(SourceId::new(kind, value))
+}
+
+fn parse_catalog_track(bytes: &[u8]) -> Result<NewTrack, i32> {
+    let mut offset = 0;
+    let primary = take_source_id(bytes, &mut offset)?;
+    let alias_count = take_u32(bytes, &mut offset)?;
+    if alias_count > MAX_RECORDS {
+        return Err(INVALID_ARGUMENT);
+    }
+    let mut aliases = Vec::with_capacity(alias_count);
+    for _ in 0..alias_count {
+        aliases.push(take_source_id(bytes, &mut offset)?);
+    }
+    let metadata = TrackMetadata {
+        title: take_string(bytes, &mut offset)?,
+        artist: take_string(bytes, &mut offset)?,
+        album: take_string(bytes, &mut offset)?,
+        file_ref: take_string(bytes, &mut offset)?,
+        duration_ms: take_i64(bytes, &mut offset)?,
+        track_number: take_i64(bytes, &mut offset)?,
+        artwork_ref: take_optional_string(bytes, &mut offset)?,
+        date_added_ms: take_optional_i64(bytes, &mut offset)?,
+    };
+    if offset != bytes.len() {
+        return Err(MALFORMED_INPUT);
+    }
+    Ok(NewTrack {
+        source: TrackSource::new(primary, aliases),
+        metadata,
+    })
+}
+
+fn parse_catalog_tracks(bytes: &[u8]) -> Result<Vec<NewTrack>, i32> {
+    let mut offset = 0;
+    let count = take_u32(bytes, &mut offset)?;
+    if count > MAX_RECORDS {
+        return Err(INVALID_ARGUMENT);
+    }
+    let mut tracks = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = take_u32(bytes, &mut offset)?;
+        let end = offset.checked_add(len).ok_or(MALFORMED_INPUT)?;
+        let record = bytes.get(offset..end).ok_or(MALFORMED_INPUT)?;
+        tracks.push(parse_catalog_track(record)?);
+        offset = end;
+    }
+    if offset != bytes.len() {
+        return Err(MALFORMED_INPUT);
+    }
+    Ok(tracks)
+}
+
+fn push_string(bytes: &mut Vec<u8>, value: &str) -> Result<(), i32> {
+    let len = u32::try_from(value.len()).map_err(|_| INVALID_ARGUMENT)?;
+    bytes.extend_from_slice(&len.to_le_bytes());
+    bytes.extend_from_slice(value.as_bytes());
+    Ok(())
+}
+
+fn push_source_id(bytes: &mut Vec<u8>, source_id: &SourceId) -> Result<(), i32> {
+    bytes.extend_from_slice(&(source_id.kind as u32).to_le_bytes());
+    push_string(bytes, &source_id.value)
+}
+
+fn push_optional_string(bytes: &mut Vec<u8>, value: Option<&str>) -> Result<(), i32> {
+    match value {
+        Some(value) => {
+            bytes.push(1);
+            push_string(bytes, value)
+        }
+        None => {
+            bytes.push(0);
+            Ok(())
+        }
+    }
+}
+
+fn push_optional_i64(bytes: &mut Vec<u8>, value: Option<i64>) {
+    match value {
+        Some(value) => {
+            bytes.push(1);
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        None => bytes.push(0),
+    }
+}
+
+fn encode_catalog_track(track: &Track) -> Result<Vec<u8>, i32> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&track.id.0.to_le_bytes());
+    push_source_id(&mut bytes, &track.source.primary)?;
+    let alias_count = u32::try_from(track.source.aliases.len()).map_err(|_| INVALID_ARGUMENT)?;
+    bytes.extend_from_slice(&alias_count.to_le_bytes());
+    for alias in &track.source.aliases {
+        push_source_id(&mut bytes, alias)?;
+    }
+    push_string(&mut bytes, &track.metadata.title)?;
+    push_string(&mut bytes, &track.metadata.artist)?;
+    push_string(&mut bytes, &track.metadata.album)?;
+    push_string(&mut bytes, &track.metadata.file_ref)?;
+    bytes.extend_from_slice(&track.metadata.duration_ms.to_le_bytes());
+    bytes.extend_from_slice(&track.metadata.track_number.to_le_bytes());
+    push_optional_string(&mut bytes, track.metadata.artwork_ref.as_deref())?;
+    push_optional_i64(&mut bytes, track.metadata.date_added_ms);
+    if bytes.len() > MAX_CATALOG_BYTES {
+        return Err(INVALID_ARGUMENT);
+    }
+    Ok(bytes)
+}
+
+fn copy_output(bytes: &[u8], owner_id: u64, callback: Option<CopyOutBytes>) -> Result<(), i32> {
+    let Some(callback) = callback else {
+        return Err(INVALID_ARGUMENT);
+    };
+    let pointer = if bytes.is_empty() {
+        std::ptr::null()
+    } else {
+        bytes.as_ptr()
+    };
+    let _callback_scope = CallbackScope::enter(owner_id);
+    if unsafe { callback(pointer, bytes.len()) } != OK {
+        return Err(CALLBACK_FAILED);
+    }
+    Ok(())
+}
+
+fn catalog_status(error: CatalogError) -> i32 {
+    match error {
+        CatalogError::InvalidSource => CATALOG_INVALID_SOURCE,
+        CatalogError::AlreadyExists => CATALOG_ALREADY_EXISTS,
+        CatalogError::NotFound => CATALOG_NOT_FOUND,
+        CatalogError::DuplicateSource => CATALOG_DUPLICATE_SOURCE,
+        CatalogError::IdExhausted => PANIC,
+    }
 }
 
 fn parse_records(bytes: &[u8]) -> Result<Vec<SearchRecord>, i32> {
@@ -589,6 +779,364 @@ pub extern "C" fn airpulse_search_results_destroy(results: u64) -> i32 {
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_catalog_v1_create_for_owner(owner_id: u64) -> u64 {
+    guarded(0, || {
+        let owner = {
+            let registry = registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry.owners.get(&owner_id).cloned()
+        };
+        let Some(owner) = owner else {
+            return 0;
+        };
+        let Some(_operation) = owner.enter() else {
+            return 0;
+        };
+        create_resource(
+            Some(owner),
+            owner_id,
+            ResourceKind::Catalog,
+            ResourceValue::Catalog(Mutex::new(Catalog::default())),
+        )
+        .unwrap_or(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_catalog_v1_destroy(catalog: u64) -> i32 {
+    guarded(PANIC, || {
+        match unregister_resource(catalog, ResourceKind::Catalog) {
+            Ok(resource) => {
+                drop(resource);
+                OK
+            }
+            Err(error) => error,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_catalog_v1_insert_track(
+    catalog: u64,
+    data_len: usize,
+    copy_data: Option<CopyIntoBuffer>,
+    copy_track_id: Option<CopyOutBytes>,
+) -> i32 {
+    guarded(PANIC, || {
+        if copy_track_id.is_none() || data_len > MAX_CATALOG_BYTES {
+            return INVALID_ARGUMENT;
+        }
+        let Some(lease) = acquire_resource(catalog, ResourceKind::Catalog) else {
+            return INVALID_ARGUMENT;
+        };
+        let bytes = match copy_input(data_len, lease.resource.owner_id, copy_data) {
+            Ok(bytes) => bytes,
+            Err(error) => return error,
+        };
+        let new_track = match parse_catalog_track(&bytes) {
+            Ok(track) => track,
+            Err(error) => return error,
+        };
+        let ResourceValue::Catalog(catalog) = &lease.resource.value else {
+            return INVALID_ARGUMENT;
+        };
+        let mut catalog = catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = match catalog.insert_track(new_track) {
+            Ok(id) => id,
+            Err(error) => return catalog_status(error),
+        };
+        match copy_output(&id.0.to_le_bytes(), lease.resource.owner_id, copy_track_id) {
+            Ok(()) => OK,
+            Err(error) => {
+                let _ = catalog.remove_track(id);
+                error
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_catalog_v1_update_track(
+    catalog: u64,
+    track_id: u64,
+    data_len: usize,
+    copy_data: Option<CopyIntoBuffer>,
+) -> i32 {
+    guarded(PANIC, || {
+        if data_len > MAX_CATALOG_BYTES {
+            return INVALID_ARGUMENT;
+        }
+        let Some(lease) = acquire_resource(catalog, ResourceKind::Catalog) else {
+            return INVALID_ARGUMENT;
+        };
+        let bytes = match copy_input(data_len, lease.resource.owner_id, copy_data) {
+            Ok(bytes) => bytes,
+            Err(error) => return error,
+        };
+        let new_track = match parse_catalog_track(&bytes) {
+            Ok(track) => track,
+            Err(error) => return error,
+        };
+        let ResourceValue::Catalog(catalog) = &lease.resource.value else {
+            return INVALID_ARGUMENT;
+        };
+        match catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .update_track(TrackId(track_id), new_track)
+        {
+            Ok(()) => OK,
+            Err(error) => catalog_status(error),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_catalog_v1_remove_track(catalog: u64, track_id: u64) -> i32 {
+    guarded(PANIC, || {
+        let Some(lease) = acquire_resource(catalog, ResourceKind::Catalog) else {
+            return INVALID_ARGUMENT;
+        };
+        let ResourceValue::Catalog(catalog) = &lease.resource.value else {
+            return INVALID_ARGUMENT;
+        };
+        match catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove_track(TrackId(track_id))
+        {
+            Ok(_) => OK,
+            Err(error) => catalog_status(error),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_catalog_v1_get_track(
+    catalog: u64,
+    track_id: u64,
+    copy_track: Option<CopyOutBytes>,
+) -> i32 {
+    guarded(PANIC, || {
+        let Some(lease) = acquire_resource(catalog, ResourceKind::Catalog) else {
+            return INVALID_ARGUMENT;
+        };
+        let ResourceValue::Catalog(catalog) = &lease.resource.value else {
+            return INVALID_ARGUMENT;
+        };
+        let track = match catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_track(TrackId(track_id))
+        {
+            Some(track) => track,
+            None => return CATALOG_NOT_FOUND,
+        };
+        let bytes = match encode_catalog_track(&track) {
+            Ok(bytes) => bytes,
+            Err(error) => return error,
+        };
+        match copy_output(&bytes, lease.resource.owner_id, copy_track) {
+            Ok(()) => OK,
+            Err(error) => error,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_catalog_v1_get_all_tracks(
+    catalog: u64,
+    copy_tracks: Option<CopyOutBytes>,
+) -> i32 {
+    guarded(PANIC, || {
+        let Some(lease) = acquire_resource(catalog, ResourceKind::Catalog) else {
+            return INVALID_ARGUMENT;
+        };
+        let ResourceValue::Catalog(catalog) = &lease.resource.value else {
+            return INVALID_ARGUMENT;
+        };
+        let tracks = catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_all_tracks();
+        let count = match u32::try_from(tracks.len()) {
+            Ok(count) => count,
+            Err(_) => return INVALID_ARGUMENT,
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&count.to_le_bytes());
+        for track in tracks {
+            let encoded = match encode_catalog_track(&track) {
+                Ok(encoded) => encoded,
+                Err(error) => return error,
+            };
+            let len = match u32::try_from(encoded.len()) {
+                Ok(len) => len,
+                Err(_) => return INVALID_ARGUMENT,
+            };
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(&encoded);
+            if bytes.len() > MAX_CATALOG_BYTES {
+                return INVALID_ARGUMENT;
+            }
+        }
+        match copy_output(&bytes, lease.resource.owner_id, copy_tracks) {
+            Ok(()) => OK,
+            Err(error) => error,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_catalog_v1_get_track_count(
+    catalog: u64,
+    copy_count: Option<CopyOutBytes>,
+) -> i32 {
+    guarded(PANIC, || {
+        if copy_count.is_none() {
+            return INVALID_ARGUMENT;
+        }
+        let Some(lease) = acquire_resource(catalog, ResourceKind::Catalog) else {
+            return INVALID_ARGUMENT;
+        };
+        let ResourceValue::Catalog(catalog) = &lease.resource.value else {
+            return INVALID_ARGUMENT;
+        };
+        let count = catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_track_count();
+        let Ok(count) = u64::try_from(count) else {
+            return PANIC;
+        };
+        match copy_output(&count.to_le_bytes(), lease.resource.owner_id, copy_count) {
+            Ok(()) => OK,
+            Err(error) => error,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_catalog_v1_clear_catalog(catalog: u64) -> i32 {
+    guarded(PANIC, || {
+        let Some(lease) = acquire_resource(catalog, ResourceKind::Catalog) else {
+            return INVALID_ARGUMENT;
+        };
+        let ResourceValue::Catalog(catalog) = &lease.resource.value else {
+            return INVALID_ARGUMENT;
+        };
+        catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear_catalog();
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_catalog_v1_resolve_source_id(
+    catalog: u64,
+    source_kind: u32,
+    source_id_len: usize,
+    copy_source_id: Option<CopyIntoBuffer>,
+    copy_track_id: Option<CopyOutBytes>,
+) -> i32 {
+    guarded(PANIC, || {
+        if copy_track_id.is_none() || source_id_len > MAX_CATALOG_BYTES {
+            return INVALID_ARGUMENT;
+        }
+        let kind = match SourceKind::try_from(source_kind) {
+            Ok(kind) => kind,
+            Err(()) => return CATALOG_INVALID_SOURCE,
+        };
+        let Some(lease) = acquire_resource(catalog, ResourceKind::Catalog) else {
+            return INVALID_ARGUMENT;
+        };
+        let bytes = match copy_input(source_id_len, lease.resource.owner_id, copy_source_id) {
+            Ok(bytes) => bytes,
+            Err(error) => return error,
+        };
+        let value = match str::from_utf8(&bytes) {
+            Ok(value) => value,
+            Err(_) => return INVALID_UTF8,
+        };
+        if value.is_empty() {
+            return CATALOG_INVALID_SOURCE;
+        }
+        let source_id = SourceId::new(kind, value);
+        let ResourceValue::Catalog(catalog) = &lease.resource.value else {
+            return INVALID_ARGUMENT;
+        };
+        let id = match catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .resolve_source_id(&source_id)
+        {
+            Some(id) => id,
+            None => return CATALOG_NOT_FOUND,
+        };
+        match copy_output(&id.0.to_le_bytes(), lease.resource.owner_id, copy_track_id) {
+            Ok(()) => OK,
+            Err(error) => error,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_catalog_v1_synchronize(
+    catalog: u64,
+    data_len: usize,
+    copy_data: Option<CopyIntoBuffer>,
+    copy_result: Option<CopyOutBytes>,
+) -> i32 {
+    guarded(PANIC, || {
+        if copy_result.is_none() || data_len > MAX_CATALOG_BYTES {
+            return INVALID_ARGUMENT;
+        }
+        let Some(lease) = acquire_resource(catalog, ResourceKind::Catalog) else {
+            return INVALID_ARGUMENT;
+        };
+        let bytes = match copy_input(data_len, lease.resource.owner_id, copy_data) {
+            Ok(bytes) => bytes,
+            Err(error) => return error,
+        };
+        let tracks = match parse_catalog_tracks(&bytes) {
+            Ok(tracks) => tracks,
+            Err(error) => return error,
+        };
+        let ResourceValue::Catalog(catalog) = &lease.resource.value else {
+            return INVALID_ARGUMENT;
+        };
+        let result = match catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .synchronize(tracks)
+        {
+            Ok(result) => result,
+            Err(error) => return catalog_status(error),
+        };
+        let (Ok(inserted), Ok(updated), Ok(removed)) = (
+            u64::try_from(result.inserted),
+            u64::try_from(result.updated),
+            u64::try_from(result.removed),
+        ) else {
+            return PANIC;
+        };
+        let mut bytes = Vec::with_capacity(24);
+        bytes.extend_from_slice(&inserted.to_le_bytes());
+        bytes.extend_from_slice(&updated.to_le_bytes());
+        bytes.extend_from_slice(&removed.to_le_bytes());
+        match copy_output(&bytes, lease.resource.owner_id, copy_result) {
+            Ok(()) => OK,
+            Err(error) => error,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,6 +1161,62 @@ mod tests {
                 bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
                 bytes.extend_from_slice(value.as_bytes());
             }
+        }
+        bytes
+    }
+
+    fn encode_catalog_track(kind: u32, source_id: &str, title: &str, file_ref: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&kind.to_le_bytes());
+        for value in [source_id] {
+            bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for value in [title, "artist", "album", file_ref] {
+            bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        }
+        bytes.extend_from_slice(&1234i64.to_le_bytes());
+        bytes.extend_from_slice(&7i64.to_le_bytes());
+        bytes.push(0);
+        bytes.push(0);
+        bytes
+    }
+
+    fn encode_catalog_track_with_alias(
+        kind: u32,
+        source_id: &str,
+        alias_kind: u32,
+        alias_id: &str,
+        title: &str,
+        file_ref: &str,
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&kind.to_le_bytes());
+        bytes.extend_from_slice(&(source_id.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(source_id.as_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&alias_kind.to_le_bytes());
+        bytes.extend_from_slice(&(alias_id.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(alias_id.as_bytes());
+        for value in [title, "artist", "album", file_ref] {
+            bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        }
+        bytes.extend_from_slice(&1234i64.to_le_bytes());
+        bytes.extend_from_slice(&7i64.to_le_bytes());
+        bytes.push(0);
+        bytes.push(0);
+        bytes
+    }
+
+    fn encode_catalog_snapshot(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        for record in records {
+            bytes.extend_from_slice(&(record.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(record);
         }
         bytes
     }
@@ -645,6 +1249,10 @@ mod tests {
             }
         });
         OK
+    }
+
+    unsafe extern "C" fn fail_test_output(_source: *const u8, _len: usize) -> i32 {
+        CALLBACK_FAILED
     }
 
     unsafe extern "C" fn store_test_handle(handle: u64) -> i32 {
@@ -1122,5 +1730,214 @@ mod tests {
                 .resources
                 .contains_key(&handle)
         );
+    }
+
+    #[test]
+    fn catalog_abi_supports_crud_alias_resolution_and_snapshot_sync() {
+        let owner = airpulse_search_owner_create();
+        let catalog = airpulse_catalog_v1_create_for_owner(owner);
+        assert_ne!(catalog, 0);
+
+        let first = encode_catalog_track(1, "media-1", "First", "/music/first.mp3");
+        set_input(first.clone());
+        TEST_OUTPUT.with(|output| output.borrow_mut().clear());
+        assert_eq!(
+            airpulse_catalog_v1_insert_track(
+                catalog,
+                first.len(),
+                Some(copy_test_input),
+                Some(copy_test_output)
+            ),
+            OK
+        );
+        let first_id = TEST_OUTPUT
+            .with(|bytes| u64::from_le_bytes(bytes.borrow().as_slice().try_into().unwrap()));
+        assert_ne!(first_id, 0);
+
+        set_input(b"/music/first.mp3".to_vec());
+        TEST_OUTPUT.with(|output| output.borrow_mut().clear());
+        assert_eq!(
+            airpulse_catalog_v1_resolve_source_id(
+                catalog,
+                SourceKind::AndroidMediaStore as u32,
+                b"/music/first.mp3".len(),
+                Some(copy_test_input),
+                Some(copy_test_output)
+            ),
+            CATALOG_NOT_FOUND
+        );
+
+        let snapshot = encode_catalog_snapshot(&[
+            encode_catalog_track(1, "media-1", "Updated", "/music/first.mp3"),
+            encode_catalog_track(2, "/music/second.mp3", "Second", "/music/second.mp3"),
+        ]);
+        set_input(snapshot.clone());
+        TEST_OUTPUT.with(|output| output.borrow_mut().clear());
+        assert_eq!(
+            airpulse_catalog_v1_synchronize(
+                catalog,
+                snapshot.len(),
+                Some(copy_test_input),
+                Some(copy_test_output)
+            ),
+            OK
+        );
+        let counts = TEST_OUTPUT.with(|bytes| bytes.borrow().clone());
+        assert_eq!(
+            counts,
+            [1u64.to_le_bytes(), 1u64.to_le_bytes(), 0u64.to_le_bytes()].concat()
+        );
+
+        TEST_OUTPUT.with(|output| output.borrow_mut().clear());
+        assert_eq!(
+            airpulse_catalog_v1_get_track(catalog, first_id, Some(copy_test_output)),
+            OK
+        );
+        let track = TEST_OUTPUT.with(|bytes| bytes.borrow().clone());
+        assert_eq!(u64::from_le_bytes(track[..8].try_into().unwrap()), first_id);
+        assert!(
+            track
+                .windows(b"Updated".len())
+                .any(|part| part == b"Updated")
+        );
+
+        TEST_OUTPUT.with(|output| output.borrow_mut().clear());
+        assert_eq!(
+            airpulse_catalog_v1_get_track_count(catalog, Some(copy_test_output)),
+            OK
+        );
+        let count =
+            TEST_OUTPUT.with(|bytes| <[u8; 8]>::try_from(bytes.borrow().as_slice()).unwrap());
+        assert_eq!(count, 2u64.to_le_bytes());
+
+        let alias_record = encode_catalog_track_with_alias(
+            SourceKind::MacOsFile as u32,
+            "/file/first.mp3",
+            SourceKind::MacOsFile as u32,
+            "/music/first.mp3",
+            "Alias",
+            "/file/first.mp3",
+        );
+        set_input(alias_record.clone());
+        assert_eq!(
+            airpulse_catalog_v1_insert_track(
+                catalog,
+                alias_record.len(),
+                Some(copy_test_input),
+                Some(copy_test_output)
+            ),
+            OK
+        );
+        let alias_id = TEST_OUTPUT
+            .with(|bytes| u64::from_le_bytes(bytes.borrow().as_slice().try_into().unwrap()));
+        assert_ne!(alias_id, first_id);
+
+        set_input(b"/music/first.mp3".to_vec());
+        TEST_OUTPUT.with(|output| output.borrow_mut().clear());
+        assert_eq!(
+            airpulse_catalog_v1_resolve_source_id(
+                catalog,
+                SourceKind::MacOsFile as u32,
+                b"/music/first.mp3".len(),
+                Some(copy_test_input),
+                Some(copy_test_output)
+            ),
+            OK
+        );
+        assert_eq!(
+            TEST_OUTPUT.with(|bytes| {
+                u64::from_le_bytes(bytes.borrow().as_slice().try_into().unwrap())
+            }),
+            alias_id
+        );
+
+        assert_eq!(airpulse_catalog_v1_remove_track(catalog, alias_id), OK);
+        assert_eq!(
+            airpulse_catalog_v1_remove_track(catalog, alias_id),
+            CATALOG_NOT_FOUND
+        );
+        assert_eq!(airpulse_catalog_v1_clear_catalog(catalog), OK);
+        assert_eq!(
+            airpulse_catalog_v1_get_track_count(catalog, Some(copy_test_output)),
+            OK
+        );
+        let count =
+            TEST_OUTPUT.with(|bytes| <[u8; 8]>::try_from(bytes.borrow().as_slice()).unwrap());
+        assert_eq!(count, 0u64.to_le_bytes());
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
+        assert_eq!(airpulse_catalog_v1_destroy(catalog), INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn catalog_abi_rejects_invalid_inputs_and_releases_resources() {
+        let owner = airpulse_search_owner_create();
+        let catalog = airpulse_catalog_v1_create_for_owner(owner);
+        let invalid_kind = encode_catalog_track(99, "external", "Bad", "/bad.mp3");
+        set_input(invalid_kind.clone());
+        assert_eq!(
+            airpulse_catalog_v1_insert_track(
+                catalog,
+                invalid_kind.len(),
+                Some(copy_test_input),
+                Some(copy_test_output)
+            ),
+            CATALOG_INVALID_SOURCE
+        );
+        let mut invalid_utf8 = encode_catalog_track(1, "external", "Bad", "/bad.mp3");
+        invalid_utf8[8] = 0xff;
+        set_input(invalid_utf8.clone());
+        assert_eq!(
+            airpulse_catalog_v1_insert_track(
+                catalog,
+                invalid_utf8.len(),
+                Some(copy_test_input),
+                Some(copy_test_output)
+            ),
+            INVALID_UTF8
+        );
+        let malformed = 1u32.to_le_bytes().to_vec();
+        set_input(malformed.clone());
+        assert_eq!(
+            airpulse_catalog_v1_insert_track(
+                catalog,
+                malformed.len(),
+                Some(copy_test_input),
+                Some(copy_test_output)
+            ),
+            MALFORMED_INPUT
+        );
+        assert_eq!(
+            airpulse_catalog_v1_insert_track(catalog, 0, None, Some(copy_test_output)),
+            INVALID_ARGUMENT
+        );
+        let valid = encode_catalog_track(1, "valid", "Valid", "/valid.mp3");
+        set_input(valid.clone());
+        assert_eq!(
+            airpulse_catalog_v1_insert_track(
+                catalog,
+                valid.len(),
+                Some(copy_test_input),
+                Some(fail_test_output)
+            ),
+            CALLBACK_FAILED
+        );
+        TEST_OUTPUT.with(|output| output.borrow_mut().clear());
+        assert_eq!(
+            airpulse_catalog_v1_get_track_count(catalog, Some(copy_test_output)),
+            OK
+        );
+        let count =
+            TEST_OUTPUT.with(|bytes| <[u8; 8]>::try_from(bytes.borrow().as_slice()).unwrap());
+        assert_eq!(count, 0u64.to_le_bytes());
+        assert_eq!(
+            airpulse_catalog_v1_get_track(catalog, u64::MAX, Some(copy_test_output)),
+            CATALOG_NOT_FOUND
+        );
+        assert_eq!(airpulse_catalog_v1_destroy(catalog), OK);
+        assert_eq!(
+            airpulse_catalog_v1_get_track_count(catalog, Some(copy_test_output)),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
     }
 }

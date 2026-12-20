@@ -30,6 +30,13 @@ enum AirpulseSearchStatus {
   AIRPULSE_SEARCH_CALLBACK_FAILED = 5
 };
 
+enum AirpulseCatalogStatus {
+  AIRPULSE_CATALOG_ALREADY_EXISTS = 6,
+  AIRPULSE_CATALOG_NOT_FOUND = 7,
+  AIRPULSE_CATALOG_DUPLICATE_SOURCE = 8,
+  AIRPULSE_CATALOG_INVALID_SOURCE = 9
+};
+
 AirpulseSearchIndex airpulse_search_index_create(void);
 int32_t airpulse_search_index_destroy(AirpulseSearchIndex index);
 
@@ -60,5 +67,60 @@ int32_t airpulse_search_results_id_copy(AirpulseSearchResults results,
                                         size_t position,
                                         AirpulseSearchCopyOutBytes copy_id);
 int32_t airpulse_search_results_destroy(AirpulseSearchResults results);
+
+/*
+ * Catalog v1 is an in-memory shadow catalog. Track IDs are provisional and
+ * valid only for the lifetime of the catalog; they are not persistence keys.
+ * The owner retains responsibility for catalog lifetime and cleanup.
+ *
+ * A v1 track payload uses little-endian fields in this order:
+ * u32 source kind, u32 source-id byte length, source-id UTF-8 bytes,
+ * u32 alias count, then for each alias u32 source kind, u32 byte length,
+ * and UTF-8 bytes; UTF-8 strings title, artist, album, and file reference,
+ * each encoded as u32 byte length followed by bytes; i64 duration milliseconds,
+ * i64 track number; u8 artwork-present (0/1) and optional length-prefixed
+ * artwork reference; u8 date-added-present (0/1) and optional i64 epoch
+ * milliseconds.
+ *
+ * Source kinds are 1=Android MediaStore, 2=macOS file reference,
+ * 3=file picker, and 4=other. Source IDs are namespaced by source kind.
+ * Callbacks are synchronous and not retained. Output bytes are borrowed only
+ * during their callback. Count and ID outputs are fixed-width little-endian
+ * bytes copied through the output callback.
+ */
+uint64_t airpulse_catalog_v1_create_for_owner(uint64_t owner_id);
+int32_t airpulse_catalog_v1_destroy(uint64_t catalog);
+int32_t airpulse_catalog_v1_insert_track(uint64_t catalog, size_t data_len,
+                                         AirpulseSearchCopyIntoBuffer copy_data,
+                                         AirpulseSearchCopyOutBytes copy_track_id);
+int32_t airpulse_catalog_v1_update_track(uint64_t catalog, uint64_t track_id,
+                                         size_t data_len,
+                                         AirpulseSearchCopyIntoBuffer copy_data);
+int32_t airpulse_catalog_v1_remove_track(uint64_t catalog, uint64_t track_id);
+/* get_track returns a u64 track ID followed by the v1 track payload. */
+int32_t airpulse_catalog_v1_get_track(uint64_t catalog, uint64_t track_id,
+                                      AirpulseSearchCopyOutBytes copy_track);
+/* get_all_tracks returns u32 count, then length-prefixed get_track records. */
+int32_t airpulse_catalog_v1_get_all_tracks(
+    uint64_t catalog, AirpulseSearchCopyOutBytes copy_tracks);
+int32_t airpulse_catalog_v1_get_track_count(
+    uint64_t catalog, AirpulseSearchCopyOutBytes copy_count);
+int32_t airpulse_catalog_v1_clear_catalog(uint64_t catalog);
+int32_t airpulse_catalog_v1_resolve_source_id(
+    uint64_t catalog, uint32_t source_kind, size_t source_id_len,
+    AirpulseSearchCopyIntoBuffer copy_source_id,
+    AirpulseSearchCopyOutBytes copy_track_id);
+
+/*
+ * Atomically replace the catalog snapshot. data is u32 record count followed
+ * by each v1 track payload prefixed by its u32 byte length. Source IDs must be
+ * unique across the snapshot. Existing IDs are preserved for matching primary
+ * source identities. The output callback receives inserted, updated, and
+ * removed counts as three little-endian u64 values.
+ */
+int32_t airpulse_catalog_v1_synchronize(
+    uint64_t catalog, size_t data_len,
+    AirpulseSearchCopyIntoBuffer copy_data,
+    AirpulseSearchCopyOutBytes copy_result);
 
 #endif

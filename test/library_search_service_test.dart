@@ -8,8 +8,10 @@ import 'package:airpulse/domain/entities/song.dart';
 import 'package:airpulse/domain/entities/song_deletion_result.dart';
 import 'package:airpulse/presentation/providers/library_provider.dart';
 import 'package:airpulse/services/library_search_ffi.dart';
+import 'package:airpulse/services/library_catalog_shadow.dart';
 import 'package:airpulse/services/library_search_service.dart';
 import 'package:airpulse/services/library_service.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const _rustLibraryPath = String.fromEnvironment('AIRPULSE_RUST_LIBRARY');
@@ -26,6 +28,24 @@ Song _song(
   album: album,
   filePath: '/music/$id.mp3',
   duration: Duration.zero,
+);
+
+CatalogTrack _catalogTrack(
+  CatalogSourceKind kind,
+  String sourceId, {
+  String title = 'Catalog title',
+  List<CatalogSourceId> aliases = const [],
+}) => CatalogTrack(
+  sourceId: CatalogSourceId(kind: kind, value: sourceId),
+  aliases: aliases,
+  title: title,
+  artist: 'Catalog artist',
+  album: 'Catalog album',
+  fileReference: '/catalog/$sourceId.mp3',
+  durationMilliseconds: 1234,
+  trackNumber: 7,
+  artworkReference: '/artwork/$sourceId.jpg',
+  dateAdded: DateTime.utc(2025, 1, 2),
 );
 
 class _RecordingEngine extends LibrarySearchEngine {
@@ -135,6 +155,18 @@ Future<void> _waitFor(bool Function() condition) async {
   while (!condition()) {
     if (DateTime.now().isAfter(deadline)) {
       throw TimeoutException('Condition was not met before the deadline.');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 1));
+  }
+}
+
+Future<void> _waitForAsync(Future<bool> Function() condition) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 2));
+  while (!await condition()) {
+    if (DateTime.now().isAfter(deadline)) {
+      throw TimeoutException(
+        'Async condition was not met before the deadline.',
+      );
     }
     await Future<void>.delayed(const Duration(milliseconds: 1));
   }
@@ -675,6 +707,116 @@ void main() {
   );
 
   test(
+    'Rust shadow catalog supports FFI CRUD, identity resolution, sync, and close',
+    () async {
+      final engine = FfiLibrarySearchEngine(libraryPath: _rustLibraryPath);
+      await engine.initialize();
+      await engine.initializeCatalog();
+      final android = _catalogTrack(
+        CatalogSourceKind.androidMediaStore,
+        'shared-origin-id',
+        aliases: const [
+          CatalogSourceId(
+            kind: CatalogSourceKind.androidMediaStore,
+            value: '/music/android.mp3',
+          ),
+        ],
+      );
+      final macOS = _catalogTrack(
+        CatalogSourceKind.macOSFile,
+        'shared-origin-id',
+      );
+
+      final androidId = await engine.insertCatalogTrack(android);
+      final macOSId = await engine.insertCatalogTrack(macOS);
+      expect(androidId, isNot(macOSId));
+      expect(await engine.getCatalogTrackCount(), 2);
+      expect(
+        (await engine.getCatalogTrackBySource(android.sourceId))?.trackId,
+        androidId,
+      );
+      expect(
+        (await engine.getCatalogTrackBySource(
+          const CatalogSourceId(
+            kind: CatalogSourceKind.androidMediaStore,
+            value: '/music/android.mp3',
+          ),
+        ))?.trackId,
+        androidId,
+      );
+      expect(
+        (await engine.getCatalogTrackBySource(macOS.sourceId))?.trackId,
+        macOSId,
+      );
+      expect(
+        await engine.getCatalogTrackBySource(
+          const CatalogSourceId(
+            kind: CatalogSourceKind.filePicker,
+            value: 'absent',
+          ),
+        ),
+        isNull,
+      );
+
+      final updatedAndroid = _catalogTrack(
+        CatalogSourceKind.androidMediaStore,
+        'shared-origin-id',
+        title: 'Updated catalog title',
+        aliases: android.aliases,
+      );
+      await engine.updateCatalogTrack(androidId, updatedAndroid);
+      expect(
+        (await engine.getCatalogTrack(androidId)).track.title,
+        'Updated catalog title',
+      );
+      await expectLater(
+        engine.insertCatalogTrack(android),
+        throwsA(isA<LibrarySearchFfiException>()),
+      );
+      await expectLater(
+        engine.updateCatalogTrack(999999, android),
+        throwsA(isA<LibrarySearchFfiException>()),
+      );
+      expect((await engine.getAllCatalogTracks()).length, 2);
+
+      final filePicker = _catalogTrack(
+        CatalogSourceKind.filePicker,
+        'picker-uuid',
+      );
+      final syncResult = await engine.synchronizeCatalog([
+        updatedAndroid,
+        filePicker,
+      ]);
+      expect(syncResult.inserted, 1);
+      expect(syncResult.updated, 0);
+      expect(syncResult.removed, 1);
+      expect(await engine.getCatalogTrackCount(), 2);
+      expect(
+        (await engine.getCatalogTrackBySource(
+          filePicker.sourceId,
+        ))?.track.sourceId,
+        filePicker.sourceId,
+      );
+
+      await engine.removeCatalogTrack(androidId);
+      await expectLater(
+        engine.getCatalogTrack(androidId),
+        throwsA(isA<LibrarySearchFfiException>()),
+      );
+      await engine.clearCatalog();
+      expect(await engine.getAllCatalogTracks(), isEmpty);
+      await engine.close();
+      await expectLater(
+        engine.getCatalogTrackCount(),
+        throwsA(isA<StateError>()),
+      );
+    },
+    skip: _rustLibraryPath.isEmpty
+        ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'
+        : false,
+  );
+
+  test(
     'LibraryProvider uses Rust FFI results and rebuilds original Songs',
     () async {
       final songs = [
@@ -703,6 +845,75 @@ void main() {
     skip: _rustLibraryPath.isEmpty
         ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'
         : false,
+  );
+
+  test(
+    'LibraryProvider mirrors Rust catalog without changing visible Songs',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final songs = [
+        _song('1001', title: 'First visible Song'),
+        _song('1002', title: 'Second visible Song'),
+      ];
+      final searchService = LibrarySearchService(
+        nativeEngine: FfiLibrarySearchEngine(libraryPath: _rustLibraryPath),
+        fallbackEngine: DartLibrarySearchEngine(),
+      );
+      final provider = LibraryProvider(
+        _TestLibraryService(songs),
+        searchService: searchService,
+      );
+      addTearDown(provider.dispose);
+
+      await provider.loadLibrary();
+      await _waitForAsync(
+        () async => await searchService.shadowCatalogCount() == songs.length,
+      );
+
+      expect(provider.songs, same(songs));
+      expect(
+        (await searchService.resolveShadowCatalogSource(
+          const CatalogSourceId(
+            kind: CatalogSourceKind.androidMediaStore,
+            value: '1001',
+          ),
+        ))?.track.title,
+        songs[0].title,
+      );
+
+      provider.setSearchQuery('first visible');
+      await _waitFor(() => provider.songs.length == 1);
+      expect(identical(provider.songs.single, songs[0]), isTrue);
+      provider.setSearchQuery('');
+      expect(provider.songs, same(songs));
+    },
+    skip: _rustLibraryPath.isEmpty
+        ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'
+        : false,
+  );
+
+  test(
+    'LibraryProvider keeps Dart library usable when Rust catalog fails',
+    () async {
+      final songs = [_song('one', title: 'Fallback catalog song')];
+      final provider = LibraryProvider(
+        _TestLibraryService(songs),
+        searchService: LibrarySearchService(
+          nativeEngine: FfiLibrarySearchEngine(
+            libraryPath: '/invalid/airpulse_search_library',
+          ),
+          fallbackEngine: DartLibrarySearchEngine(),
+        ),
+      );
+      addTearDown(provider.dispose);
+
+      await provider.loadLibrary();
+      expect(provider.songs, same(songs));
+      provider.setSearchQuery('fallback catalog');
+      await _waitFor(() => provider.songs.length == 1);
+      expect(provider.songs.single, same(songs.single));
+    },
   );
 
   test(

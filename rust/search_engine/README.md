@@ -6,6 +6,17 @@ search returns IDs in library order. Inputs use explicit byte lengths and the
 documented little-endian record format. Indexes and result handles must each be
 destroyed exactly once by the caller.
 
+The in-memory Rust catalog is exposed additively through the
+`airpulse_catalog_v1_*` ABI. It owns Rust-only `Track`, `TrackId`, source, and
+metadata models, supports CRUD, source-alias resolution, and atomic snapshot
+synchronization, and reuses the search ABI's owner-scoped resource registry.
+Track IDs are provisional for the in-memory catalog lifetime and are not
+restart-stable identifiers. Source IDs include a source kind; identical text
+from Android MediaStore, macOS file references, and the file picker therefore
+remains distinct. The catalog is currently a shadow mirror: Dart remains the
+source used by the UI and player, and catalog errors are reported without
+blocking library operations.
+
 The Flutter FFI wrapper keeps the native index and library handle in a dedicated
 isolate. Native calls are synchronous only inside that isolate. Android packages
 the three ABIs present in the project's Flutter APKs (`arm64-v8a`,
