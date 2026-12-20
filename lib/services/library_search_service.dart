@@ -72,6 +72,15 @@ class DartLibrarySearchEngine extends LibrarySearchEngine {
   }
 }
 
+class _CatalogSyncRequest {
+  _CatalogSyncRequest({required this.revision, required this.tracks})
+    : completer = Completer<CatalogSyncOutcome>();
+
+  final int revision;
+  final List<CatalogTrack> tracks;
+  final Completer<CatalogSyncOutcome> completer;
+}
+
 class LibrarySearchService {
   LibrarySearchService({
     LibrarySearchEngine? nativeEngine,
@@ -99,14 +108,43 @@ class LibrarySearchService {
   bool _initialized = false;
   bool _fallbackInitialized = false;
   bool _closed = false;
+  bool _resourcesClosed = false;
+  int _catalogSyncRevision = 0;
+  _CatalogSyncRequest? _activeCatalogSync;
+  _CatalogSyncRequest? _pendingCatalogSync;
+  Future<void>? _closeFuture;
 
   bool get supportsShadowCatalog => _nativeEngine is LibraryCatalogShadowEngine;
 
   Future<void> initialize() => _serialize(_ensureInitialized);
 
-  Future<CatalogSyncResult> synchronizeShadowCatalog(
+  Future<CatalogSyncOutcome> synchronizeShadowCatalog(
     List<CatalogTrack> tracks,
-  ) => _runCatalog((engine) => engine.synchronizeCatalog(tracks));
+  ) {
+    if (_closed) {
+      return Future<CatalogSyncOutcome>.error(
+        StateError('The search service is closed.'),
+      );
+    }
+    final request = _CatalogSyncRequest(
+      revision: ++_catalogSyncRevision,
+      tracks: List<CatalogTrack>.unmodifiable(tracks),
+    );
+    if (_activeCatalogSync == null) {
+      _startCatalogSync(request);
+    } else {
+      final superseded = _pendingCatalogSync;
+      if (superseded != null && !superseded.completer.isCompleted) {
+        superseded.completer.completeError(
+          StateError(
+            'The catalog snapshot was superseded by a newer snapshot.',
+          ),
+        );
+      }
+      _pendingCatalogSync = request;
+    }
+    return request.completer.future;
+  }
 
   Future<int> shadowCatalogCount() =>
       _runCatalog((engine) => engine.getCatalogTrackCount());
@@ -144,33 +182,45 @@ class LibrarySearchService {
     }
   });
 
-  Future<void> close() => _serialize(() async {
-    if (_closed) return;
+  Future<void> close() {
     _closed = true;
-    final activeEngine = _activeEngine;
-    _activeEngine = null;
-    Object? closeError;
-    StackTrace? closeStackTrace;
-    if (activeEngine != null) {
-      try {
-        await activeEngine.close();
-      } catch (error, stackTrace) {
-        closeError = error;
-        closeStackTrace = stackTrace;
+    return _closeFuture ??= _serialize(() async {
+      if (_resourcesClosed) return;
+      _resourcesClosed = true;
+      final pending = _pendingCatalogSync;
+      _pendingCatalogSync = null;
+      if (pending != null && !pending.completer.isCompleted) {
+        pending.completer.completeError(
+          StateError(
+            'The search service was closed with a pending catalog sync.',
+          ),
+        );
       }
-    }
-    if (_fallbackInitialized && !identical(activeEngine, _fallbackEngine)) {
-      try {
-        await _fallbackEngine.close();
-      } catch (error, stackTrace) {
-        closeError ??= error;
-        closeStackTrace ??= stackTrace;
+      final activeEngine = _activeEngine;
+      _activeEngine = null;
+      Object? closeError;
+      StackTrace? closeStackTrace;
+      if (activeEngine != null) {
+        try {
+          await activeEngine.close();
+        } catch (error, stackTrace) {
+          closeError = error;
+          closeStackTrace = stackTrace;
+        }
       }
-    }
-    if (closeError != null) {
-      Error.throwWithStackTrace(closeError, closeStackTrace!);
-    }
-  });
+      if (_fallbackInitialized && !identical(activeEngine, _fallbackEngine)) {
+        try {
+          await _fallbackEngine.close();
+        } catch (error, stackTrace) {
+          closeError ??= error;
+          closeStackTrace ??= stackTrace;
+        }
+      }
+      if (closeError != null) {
+        Error.throwWithStackTrace(closeError, closeStackTrace!);
+      }
+    });
+  }
 
   Future<void> _ensureInitialized() async {
     _ensureOpen();
@@ -189,6 +239,41 @@ class LibrarySearchService {
       }
     }
     _initialized = true;
+  }
+
+  void _startCatalogSync(_CatalogSyncRequest request) {
+    _activeCatalogSync = request;
+    unawaited(
+      _runCatalog(
+            (engine) =>
+                engine.synchronizeCatalog(request.revision, request.tracks),
+          )
+          .then<void>((result) {
+            if (!request.completer.isCompleted) {
+              request.completer.complete(result);
+            }
+          })
+          .catchError((Object error, StackTrace stackTrace) {
+            if (!request.completer.isCompleted) {
+              request.completer.completeError(error, stackTrace);
+            }
+          })
+          .whenComplete(() {
+            if (!identical(_activeCatalogSync, request)) return;
+            _activeCatalogSync = null;
+            final pending = _pendingCatalogSync;
+            _pendingCatalogSync = null;
+            if (pending != null && !_closed) {
+              _startCatalogSync(pending);
+            } else if (pending != null && !pending.completer.isCompleted) {
+              pending.completer.completeError(
+                StateError(
+                  'The search service was closed with a pending catalog sync.',
+                ),
+              );
+            }
+          }),
+    );
   }
 
   Future<void> _initializeFallback() async {

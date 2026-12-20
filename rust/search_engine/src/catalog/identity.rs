@@ -54,3 +54,10 @@ impl TrackSource {
         std::iter::once(&self.primary).chain(self.aliases.iter())
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityResolution {
+    Resolved(TrackId),
+    Ambiguous(Vec<TrackId>),
+    NotFound,
+}

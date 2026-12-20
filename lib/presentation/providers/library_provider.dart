@@ -440,11 +440,33 @@ class LibraryProvider extends ChangeNotifier {
       _searchService
           .synchronizeShadowCatalog(tracks)
           .then<void>((result) {
-            debugPrint(
-              'LibraryProvider: Rust shadow catalog count=${tracks.length}, '
-              'inserted=${result.inserted}, updated=${result.updated}, '
-              'removed=${result.removed}.',
-            );
+            switch (result) {
+              case CatalogSyncResult():
+                debugPrint(
+                  'LibraryProvider: Rust shadow catalog revision='
+                  '${result.revision}, count=${tracks.length}, '
+                  'inserted=${result.inserted}, updated=${result.updated}, '
+                  'removed=${result.removed}.',
+                );
+              case CatalogSyncResultDeliveryFailure():
+                debugPrint(
+                  'LibraryProvider: Rust shadow catalog revision='
+                  '${result.revision} was applied, but result counters '
+                  'could not be delivered.',
+                );
+              case CatalogSyncNotApplied():
+                debugPrint(
+                  'LibraryProvider: Rust shadow catalog revision='
+                  '${result.revision} was not applied '
+                  '(status ${result.statusCode}): ${result.message}',
+                );
+              case CatalogSyncOutcomeUnknown():
+                debugPrint(
+                  'LibraryProvider: Rust shadow catalog revision='
+                  '${result.revision} may have been applied; '
+                  'the outcome is unknown: ${result.message}',
+                );
+            }
           })
           .catchError((Object error, StackTrace stackTrace) {
             debugPrint(
@@ -481,6 +503,9 @@ class LibraryProvider extends ChangeNotifier {
         ),
       ];
     } else if (defaultTargetPlatform == TargetPlatform.macOS) {
+      // macOS currently uses the file path as its provisional primary identity.
+      // It may change after moves or renames and is not persistent identity.
+      // A durable strategy must be evaluated before Fase 3.3 persistence.
       sourceId = CatalogSourceId(
         kind: CatalogSourceKind.macOSFile,
         value: song.filePath,

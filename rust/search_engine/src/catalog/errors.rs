@@ -5,4 +5,5 @@ pub enum CatalogError {
     NotFound,
     DuplicateSource,
     IdExhausted,
+    StaleRevision,
 }

@@ -22,6 +22,9 @@ const CATALOG_ALREADY_EXISTS: i32 = 6;
 const CATALOG_NOT_FOUND: i32 = 7;
 const CATALOG_DUPLICATE_SOURCE: i32 = 8;
 const CATALOG_INVALID_SOURCE: i32 = 9;
+const CATALOG_AMBIGUOUS_SOURCE: i32 = 10;
+const CATALOG_SYNC_RESULT_DELIVERY_FAILED: i32 = 11;
+const CATALOG_STALE_REVISION: i32 = 12;
 const MAX_INDEX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CATALOG_BYTES: usize = 256 * 1024 * 1024;
 const MAX_QUERY_BYTES: usize = 1024 * 1024;
@@ -508,6 +511,7 @@ fn catalog_status(error: CatalogError) -> i32 {
         CatalogError::NotFound => CATALOG_NOT_FOUND,
         CatalogError::DuplicateSource => CATALOG_DUPLICATE_SOURCE,
         CatalogError::IdExhausted => PANIC,
+        CatalogError::StaleRevision => CATALOG_STALE_REVISION,
     }
 }
 
@@ -1071,13 +1075,14 @@ pub extern "C" fn airpulse_catalog_v1_resolve_source_id(
         let ResourceValue::Catalog(catalog) = &lease.resource.value else {
             return INVALID_ARGUMENT;
         };
-        let id = match catalog
+        let resolution = catalog
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .resolve_source_id(&source_id)
-        {
-            Some(id) => id,
-            None => return CATALOG_NOT_FOUND,
+            .resolve_source_id(&source_id);
+        let id = match resolution {
+            catalog::IdentityResolution::Resolved(id) => id,
+            catalog::IdentityResolution::Ambiguous(_) => return CATALOG_AMBIGUOUS_SOURCE,
+            catalog::IdentityResolution::NotFound => return CATALOG_NOT_FOUND,
         };
         match copy_output(&id.0.to_le_bytes(), lease.resource.owner_id, copy_track_id) {
             Ok(()) => OK,
@@ -1132,7 +1137,63 @@ pub extern "C" fn airpulse_catalog_v1_synchronize(
         bytes.extend_from_slice(&removed.to_le_bytes());
         match copy_output(&bytes, lease.resource.owner_id, copy_result) {
             Ok(()) => OK,
+            Err(CALLBACK_FAILED) => CATALOG_SYNC_RESULT_DELIVERY_FAILED,
             Err(error) => error,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn airpulse_catalog_v2_synchronize(
+    catalog: u64,
+    revision: u64,
+    data_len: usize,
+    copy_data: Option<CopyIntoBuffer>,
+    copy_result: Option<CopyOutBytes>,
+) -> i32 {
+    guarded(PANIC, || {
+        if revision == 0 || copy_result.is_none() || data_len > MAX_CATALOG_BYTES {
+            return INVALID_ARGUMENT;
+        }
+        let Some(lease) = acquire_resource(catalog, ResourceKind::Catalog) else {
+            return INVALID_ARGUMENT;
+        };
+        let bytes = match copy_input(data_len, lease.resource.owner_id, copy_data) {
+            Ok(bytes) => bytes,
+            Err(error) => return error,
+        };
+        let tracks = match parse_catalog_tracks(&bytes) {
+            Ok(tracks) => tracks,
+            Err(error) => return error,
+        };
+        let ResourceValue::Catalog(catalog) = &lease.resource.value else {
+            return INVALID_ARGUMENT;
+        };
+        let result = match catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .synchronize_at_revision(revision, tracks)
+        {
+            Ok(result) => result,
+            Err(error) => return catalog_status(error),
+        };
+        let (Ok(inserted), Ok(updated), Ok(removed)) = (
+            u64::try_from(result.inserted),
+            u64::try_from(result.updated),
+            u64::try_from(result.removed),
+        ) else {
+            return PANIC;
+        };
+        let mut output = [0u8; 32];
+        output[..8].copy_from_slice(&revision.to_le_bytes());
+        output[8..16].copy_from_slice(&inserted.to_le_bytes());
+        output[16..24].copy_from_slice(&updated.to_le_bytes());
+        output[24..32].copy_from_slice(&removed.to_le_bytes());
+        match catch_unwind(AssertUnwindSafe(|| {
+            copy_output(&output, lease.resource.owner_id, copy_result)
+        })) {
+            Ok(Ok(())) => OK,
+            Ok(Err(_)) | Err(_) => CATALOG_SYNC_RESULT_DELIVERY_FAILED,
         }
     })
 }
@@ -1309,6 +1370,17 @@ mod tests {
             OK
         );
         index
+    }
+
+    fn synchronize_v2(catalog: u64, revision: u64, snapshot: Vec<u8>) -> i32 {
+        set_input(snapshot.clone());
+        airpulse_catalog_v2_synchronize(
+            catalog,
+            revision,
+            snapshot.len(),
+            Some(copy_test_input),
+            Some(copy_test_output),
+        )
     }
 
     fn search(index: u64, query: &[u8]) -> Result<(u64, Vec<String>), i32> {
@@ -1730,6 +1802,223 @@ mod tests {
                 .resources
                 .contains_key(&handle)
         );
+    }
+
+    #[test]
+    fn synchronization_callback_failure_is_distinct_and_snapshot_is_applied() {
+        let owner = airpulse_search_owner_create();
+        let catalog = airpulse_catalog_v1_create_for_owner(owner);
+        let snapshot = encode_catalog_snapshot(&[encode_catalog_track(
+            2,
+            "/music/callback.mp3",
+            "Callback",
+            "/music/callback.mp3",
+        )]);
+        set_input(snapshot.clone());
+        assert_eq!(
+            airpulse_catalog_v1_synchronize(
+                catalog,
+                snapshot.len(),
+                Some(copy_test_input),
+                Some(fail_test_output)
+            ),
+            CATALOG_SYNC_RESULT_DELIVERY_FAILED
+        );
+        TEST_OUTPUT.with(|output| output.borrow_mut().clear());
+        assert_eq!(
+            airpulse_catalog_v1_get_track_count(catalog, Some(copy_test_output)),
+            OK
+        );
+        let count =
+            TEST_OUTPUT.with(|bytes| <[u8; 8]>::try_from(bytes.borrow().as_slice()).unwrap());
+        assert_eq!(count, 1u64.to_le_bytes());
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
+    }
+
+    #[test]
+    fn revisioned_catalog_abi_orders_snapshots_and_preserves_state_on_invalid_input() {
+        let owner = airpulse_search_owner_create();
+        let catalog = airpulse_catalog_v1_create_for_owner(owner);
+        let first = encode_catalog_snapshot(&[encode_catalog_track(
+            3,
+            "primary-one",
+            "revision one",
+            "/same/path.mp3",
+        )]);
+        let second = encode_catalog_snapshot(&[encode_catalog_track(
+            3,
+            "primary-two",
+            "revision two",
+            "/same/path.mp3",
+        )]);
+
+        assert_eq!(synchronize_v2(catalog, 1, first.clone()), OK);
+        assert_eq!(synchronize_v2(catalog, 2, second.clone()), OK);
+        assert_eq!(
+            synchronize_v2(catalog, 1, first.clone()),
+            CATALOG_STALE_REVISION
+        );
+        assert_eq!(synchronize_v2(catalog, 2, first), CATALOG_STALE_REVISION);
+
+        set_input(1u32.to_le_bytes().to_vec());
+        assert_eq!(
+            airpulse_catalog_v2_synchronize(
+                catalog,
+                3,
+                4,
+                Some(copy_test_input),
+                Some(copy_test_output),
+            ),
+            MALFORMED_INPUT
+        );
+        TEST_OUTPUT.with(|output| output.borrow_mut().clear());
+        assert_eq!(
+            airpulse_catalog_v1_get_all_tracks(catalog, Some(copy_test_output)),
+            OK
+        );
+        let unchanged_tracks = TEST_OUTPUT.with(|output| output.borrow().clone());
+        assert!(
+            unchanged_tracks
+                .windows(b"revision two".len())
+                .any(|part| part == b"revision two")
+        );
+        assert!(
+            !unchanged_tracks
+                .windows(b"revision one".len())
+                .any(|part| part == b"revision one")
+        );
+        assert_eq!(synchronize_v2(catalog, 3, second), OK);
+        let revision_counts = TEST_OUTPUT.with(|output| output.borrow().clone());
+        assert_eq!(revision_counts.len(), 32);
+        assert_eq!(&revision_counts[..8], &3u64.to_le_bytes());
+
+        TEST_OUTPUT.with(|output| output.borrow_mut().clear());
+        assert_eq!(
+            airpulse_catalog_v1_get_all_tracks(catalog, Some(copy_test_output)),
+            OK
+        );
+        let tracks = TEST_OUTPUT.with(|output| output.borrow().clone());
+        assert!(
+            tracks
+                .windows(b"revision two".len())
+                .any(|part| part == b"revision two")
+        );
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
+    }
+
+    #[test]
+    fn revisioned_catalog_callback_failure_reports_applied_and_consumes_revision() {
+        let owner = airpulse_search_owner_create();
+        let catalog = airpulse_catalog_v1_create_for_owner(owner);
+        let snapshot = encode_catalog_snapshot(&[encode_catalog_track(
+            2,
+            "/music/applied.mp3",
+            "Applied",
+            "/music/applied.mp3",
+        )]);
+        set_input(snapshot.clone());
+        assert_eq!(
+            airpulse_catalog_v2_synchronize(
+                catalog,
+                1,
+                snapshot.len(),
+                Some(copy_test_input),
+                Some(fail_test_output),
+            ),
+            CATALOG_SYNC_RESULT_DELIVERY_FAILED
+        );
+        assert_eq!(synchronize_v2(catalog, 1, snapshot), CATALOG_STALE_REVISION);
+        TEST_OUTPUT.with(|output| output.borrow_mut().clear());
+        assert_eq!(
+            airpulse_catalog_v1_get_track_count(catalog, Some(copy_test_output)),
+            OK
+        );
+        let count =
+            TEST_OUTPUT.with(|bytes| <[u8; 8]>::try_from(bytes.borrow().as_slice()).unwrap());
+        assert_eq!(count, 1u64.to_le_bytes());
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
+    }
+
+    #[test]
+    fn concurrent_revisioned_snapshots_leave_the_highest_revision_applied() {
+        let owner = airpulse_search_owner_create();
+        let catalog = airpulse_catalog_v1_create_for_owner(owner);
+        let start = Arc::new(Barrier::new(3));
+        let lower_snapshot = encode_catalog_snapshot(&[encode_catalog_track(
+            3,
+            "lower",
+            "lower revision",
+            "/same/path.mp3",
+        )]);
+        let higher_snapshot = encode_catalog_snapshot(&[encode_catalog_track(
+            3,
+            "higher",
+            "higher revision",
+            "/same/path.mp3",
+        )]);
+        let lower_start = Arc::clone(&start);
+        let lower = thread::spawn(move || {
+            set_input(lower_snapshot.clone());
+            lower_start.wait();
+            airpulse_catalog_v2_synchronize(
+                catalog,
+                1,
+                lower_snapshot.len(),
+                Some(copy_test_input),
+                Some(copy_test_output),
+            )
+        });
+        let higher_start = Arc::clone(&start);
+        let higher = thread::spawn(move || {
+            set_input(higher_snapshot.clone());
+            higher_start.wait();
+            airpulse_catalog_v2_synchronize(
+                catalog,
+                2,
+                higher_snapshot.len(),
+                Some(copy_test_input),
+                Some(copy_test_output),
+            )
+        });
+        start.wait();
+        assert!(matches!(lower.join().unwrap(), OK | CATALOG_STALE_REVISION));
+        assert_eq!(higher.join().unwrap(), OK);
+
+        TEST_OUTPUT.with(|output| output.borrow_mut().clear());
+        assert_eq!(
+            airpulse_catalog_v1_get_all_tracks(catalog, Some(copy_test_output)),
+            OK
+        );
+        let tracks = TEST_OUTPUT.with(|output| output.borrow().clone());
+        assert!(
+            tracks
+                .windows(b"higher revision".len())
+                .any(|part| part == b"higher revision")
+        );
+        assert!(
+            !tracks
+                .windows(b"lower revision".len())
+                .any(|part| part == b"lower revision")
+        );
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
+    }
+
+    #[test]
+    fn recreated_catalog_accepts_revision_one_again() {
+        let owner = airpulse_search_owner_create();
+        let snapshot = encode_catalog_snapshot(&[encode_catalog_track(
+            3,
+            "catalog",
+            "new catalog",
+            "/catalog.mp3",
+        )]);
+        let first_catalog = airpulse_catalog_v1_create_for_owner(owner);
+        assert_eq!(synchronize_v2(first_catalog, 1, snapshot.clone()), OK);
+        assert_eq!(airpulse_catalog_v1_destroy(first_catalog), OK);
+
+        let recreated_catalog = airpulse_catalog_v1_create_for_owner(owner);
+        assert_eq!(synchronize_v2(recreated_catalog, 1, snapshot), OK);
+        assert_eq!(airpulse_search_owner_destroy(owner), OK);
     }
 
     #[test]

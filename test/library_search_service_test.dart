@@ -48,6 +48,83 @@ CatalogTrack _catalogTrack(
   dateAdded: DateTime.utc(2025, 1, 2),
 );
 
+class _RecordingCatalogEngine extends LibrarySearchEngine
+    implements LibraryCatalogShadowEngine {
+  int initializeCatalogCount = 0;
+  int activeSynchronizations = 0;
+  int maxActiveSynchronizations = 0;
+  final List<List<CatalogTrack>> synchronizedTracks = [];
+  final List<int> synchronizedRevisions = [];
+  final List<Completer<CatalogSyncResult>> synchronizationCompletions = [];
+
+  @override
+  Future<void> initialize() async {}
+
+  @override
+  Future<void> updateIndex(List<Song> songs) async {}
+
+  @override
+  Future<List<String>> searchIds(String query) async => const [];
+
+  @override
+  Future<void> close() async {}
+
+  @override
+  Future<void> initializeCatalog() async {
+    initializeCatalogCount++;
+  }
+
+  @override
+  Future<int> insertCatalogTrack(CatalogTrack track) async => 1;
+
+  @override
+  Future<void> updateCatalogTrack(int trackId, CatalogTrack track) async {}
+
+  @override
+  Future<void> removeCatalogTrack(int trackId) async {}
+
+  @override
+  Future<CatalogTrackEntry> getCatalogTrack(int trackId) async =>
+      CatalogTrackEntry(
+        trackId: trackId,
+        track: _catalogTrack(CatalogSourceKind.other, '$trackId'),
+      );
+
+  @override
+  Future<CatalogTrackEntry?> getCatalogTrackBySource(
+    CatalogSourceId sourceId,
+  ) async => null;
+
+  @override
+  Future<List<CatalogTrackEntry>> getAllCatalogTracks() async => const [];
+
+  @override
+  Future<int> getCatalogTrackCount() async => synchronizedTracks.length;
+
+  @override
+  Future<void> clearCatalog() async {}
+
+  @override
+  Future<CatalogSyncOutcome> synchronizeCatalog(
+    int revision,
+    List<CatalogTrack> tracks,
+  ) {
+    synchronizedTracks.add(List<CatalogTrack>.of(tracks));
+    synchronizedRevisions.add(revision);
+    activeSynchronizations++;
+    if (activeSynchronizations > maxActiveSynchronizations) {
+      maxActiveSynchronizations = activeSynchronizations;
+    }
+    final completer = Completer<CatalogSyncResult>();
+    synchronizationCompletions.add(completer);
+    completer.future.then<void>(
+      (_) => activeSynchronizations--,
+      onError: (Object _, StackTrace __) => activeSynchronizations--,
+    );
+    return completer.future;
+  }
+}
+
 class _RecordingEngine extends LibrarySearchEngine {
   int initializeCount = 0;
   int closeCount = 0;
@@ -174,6 +251,123 @@ Future<void> _waitForAsync(Future<bool> Function() condition) async {
 
 void main() {
   group('Dart library search fallback', () {
+    test(
+      'catalog snapshots coalesce to one active and one newest pending',
+      () async {
+        final engine = _RecordingCatalogEngine();
+        final service = LibrarySearchService(nativeEngine: engine);
+        await service.initialize();
+
+        final first = _catalogTrack(CatalogSourceKind.filePicker, 'first');
+        final second = _catalogTrack(CatalogSourceKind.filePicker, 'second');
+        final third = _catalogTrack(CatalogSourceKind.filePicker, 'third');
+
+        final firstFuture = service.synchronizeShadowCatalog([first]);
+        await _waitFor(() => engine.synchronizedTracks.length == 1);
+        final secondFuture = service.synchronizeShadowCatalog([second]);
+        final secondExpectation = expectLater(
+          secondFuture,
+          throwsA(isA<StateError>()),
+        );
+        final thirdFuture = service.synchronizeShadowCatalog([third]);
+        await _waitFor(() => engine.activeSynchronizations == 1);
+        expect(engine.maxActiveSynchronizations, 1);
+        expect(engine.synchronizedRevisions, [1]);
+
+        engine.synchronizationCompletions.first.complete(
+          const CatalogSyncResult(inserted: 1, updated: 0, removed: 0),
+        );
+        await firstFuture;
+        await secondExpectation;
+        await _waitFor(() => engine.synchronizedTracks.length == 2);
+        expect(engine.synchronizedTracks.last.single.sourceId.value, 'third');
+        expect(engine.synchronizedRevisions, [1, 3]);
+
+        engine.synchronizationCompletions.last.complete(
+          const CatalogSyncResult(inserted: 0, updated: 1, removed: 0),
+        );
+        final thirdResult = await thirdFuture;
+        expect(thirdResult, isA<CatalogSyncResult>());
+        expect((thirdResult as CatalogSyncResult).updated, 1);
+        expect(engine.activeSynchronizations, 0);
+        await service.close();
+      },
+    );
+
+    test(
+      'continues with the pending snapshot after an active failure',
+      () async {
+        final engine = _RecordingCatalogEngine();
+        final service = LibrarySearchService(nativeEngine: engine);
+        await service.initialize();
+
+        final active = service.synchronizeShadowCatalog([
+          _catalogTrack(CatalogSourceKind.filePicker, 'active'),
+        ]);
+        await _waitFor(() => engine.synchronizationCompletions.length == 1);
+        final activeExpectation = expectLater(
+          active,
+          throwsA(isA<StateError>()),
+        );
+        final pending = service.synchronizeShadowCatalog([
+          _catalogTrack(CatalogSourceKind.filePicker, 'pending'),
+        ]);
+        final pendingExpectation = expectLater(
+          pending,
+          throwsA(isA<StateError>()),
+        );
+
+        engine.synchronizationCompletions.first.completeError(
+          StateError('injected active snapshot failure'),
+        );
+        await activeExpectation;
+        await _waitFor(() => engine.synchronizationCompletions.length == 2);
+        engine.synchronizationCompletions.last.completeError(
+          StateError('injected pending snapshot failure'),
+        );
+        await pendingExpectation;
+        expect(engine.synchronizedRevisions, [1, 2]);
+        await service.close();
+      },
+    );
+
+    test(
+      'close completes active work and rejects the pending snapshot',
+      () async {
+        final engine = _RecordingCatalogEngine();
+        final service = LibrarySearchService(nativeEngine: engine);
+        await service.initialize();
+
+        final active = service.synchronizeShadowCatalog([
+          _catalogTrack(CatalogSourceKind.filePicker, 'active-close'),
+        ]);
+        await _waitFor(() => engine.synchronizationCompletions.length == 1);
+        final pending = service.synchronizeShadowCatalog([
+          _catalogTrack(CatalogSourceKind.filePicker, 'pending-close'),
+        ]);
+        final pendingExpectation = expectLater(
+          pending,
+          throwsA(isA<StateError>()),
+        );
+        final close = service.close();
+        final afterClose = expectLater(
+          service.synchronizeShadowCatalog([
+            _catalogTrack(CatalogSourceKind.filePicker, 'after-close'),
+          ]),
+          throwsA(isA<StateError>()),
+        );
+
+        engine.synchronizationCompletions.first.complete(
+          const CatalogSyncResult(inserted: 1, updated: 0, removed: 0),
+        );
+        expect(await active, isA<CatalogSyncResult>());
+        await close.timeout(const Duration(seconds: 2));
+        await pendingExpectation;
+        await afterClose;
+        expect(engine.synchronizedTracks, hasLength(1));
+      },
+    );
+
     test(
       'matches title, artist, and album with legacy lowercase semantics',
       () async {
@@ -783,13 +977,20 @@ void main() {
         CatalogSourceKind.filePicker,
         'picker-uuid',
       );
-      final syncResult = await engine.synchronizeCatalog([
+      final syncResult = await engine.synchronizeCatalog(1, [
         updatedAndroid,
         filePicker,
       ]);
-      expect(syncResult.inserted, 1);
-      expect(syncResult.updated, 0);
-      expect(syncResult.removed, 1);
+      expect(syncResult, isA<CatalogSyncResult>());
+      final deliveredSync = syncResult as CatalogSyncResult;
+      expect(deliveredSync.revision, 1);
+      expect(deliveredSync.inserted, 1);
+      expect(deliveredSync.updated, 0);
+      expect(deliveredSync.removed, 1);
+      expect(await engine.getCatalogTrackCount(), 2);
+      final staleSync = await engine.synchronizeCatalog(1, const []);
+      expect(staleSync, isA<CatalogSyncNotApplied>());
+      expect((staleSync as CatalogSyncNotApplied).statusCode, 12);
       expect(await engine.getCatalogTrackCount(), 2);
       expect(
         (await engine.getCatalogTrackBySource(
@@ -810,6 +1011,69 @@ void main() {
         engine.getCatalogTrackCount(),
         throwsA(isA<StateError>()),
       );
+    },
+    skip: _rustLibraryPath.isEmpty
+        ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'
+        : false,
+  );
+
+  test(
+    'reports applied snapshot when result delivery callback fails',
+    () async {
+      final engine = FfiLibrarySearchEngine(
+        libraryPath: _rustLibraryPath,
+        failCatalogResultCallbackForTesting: true,
+      );
+      addTearDown(engine.close);
+      await engine.initialize();
+      await engine.initializeCatalog();
+
+      final outcome = await engine.synchronizeCatalog(1, [
+        _catalogTrack(CatalogSourceKind.filePicker, 'callback-failure'),
+      ]);
+      expect(outcome, isA<CatalogSyncResultDeliveryFailure>());
+      expect(outcome.applied, isTrue);
+      expect(
+        (outcome as CatalogSyncResultDeliveryFailure).resultDelivered,
+        isFalse,
+      );
+      expect(await engine.getCatalogTrackCount(), 1);
+
+      final duplicateRevision = await engine.synchronizeCatalog(1, const []);
+      expect(duplicateRevision, isA<CatalogSyncNotApplied>());
+      expect((duplicateRevision as CatalogSyncNotApplied).statusCode, 12);
+      await engine.close();
+    },
+    skip: _rustLibraryPath.isEmpty
+        ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'
+        : false,
+  );
+
+  test(
+    'settles an interrupted sync as unknown and reclaims its owner once',
+    () async {
+      final engine = FfiLibrarySearchEngine(
+        libraryPath: _rustLibraryPath,
+        terminateWorkerAfterCatalogSyncForTesting: true,
+      );
+      await engine.initialize();
+      final ownerId = engine.ownerIdForTesting!;
+      final createForOwner = DynamicLibrary.open(_rustLibraryPath)
+          .lookupFunction<Uint64 Function(Uint64), int Function(int)>(
+            'airpulse_search_index_create_for_owner',
+          );
+
+      final outcome = await engine
+          .synchronizeCatalog(1, [
+            _catalogTrack(CatalogSourceKind.filePicker, 'worker-exit'),
+          ])
+          .timeout(const Duration(seconds: 2));
+      expect(outcome, isA<CatalogSyncOutcomeUnknown>());
+      expect(outcome.applied, isNull);
+      expect(createForOwner(ownerId), 0);
+      await engine.close().timeout(const Duration(seconds: 2));
+      await engine.close();
+      expect(engine.ownerIdForTesting, isNull);
     },
     skip: _rustLibraryPath.isEmpty
         ? 'Set AIRPULSE_RUST_LIBRARY to run native FFI integration tests.'

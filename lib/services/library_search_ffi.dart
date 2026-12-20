@@ -11,6 +11,9 @@ import '../domain/entities/song.dart';
 import 'library_catalog_shadow.dart';
 import 'library_search_service.dart';
 
+const int _callbackFailed = 5;
+const int _catalogSyncResultDeliveryFailed = 11;
+
 LibrarySearchEngine createNativeLibrarySearchEngine({String? libraryPath}) =>
     FfiLibrarySearchEngine(libraryPath: libraryPath);
 
@@ -71,6 +74,7 @@ typedef _CatalogResolveDart =
 typedef _CatalogSynchronizeNative =
     Int32 Function(
       Uint64,
+      Uint64,
       IntPtr,
       Pointer<NativeFunction<_CopyIntoBufferNative>>,
       Pointer<NativeFunction<_CopyOutBytesNative>>,
@@ -79,17 +83,28 @@ typedef _CatalogSynchronizeDart =
     int Function(
       int,
       int,
+      int,
       Pointer<NativeFunction<_CopyIntoBufferNative>>,
       Pointer<NativeFunction<_CopyOutBytesNative>>,
     );
 
 class FfiLibrarySearchEngine extends LibrarySearchEngine
     implements LibraryCatalogShadowEngine {
-  FfiLibrarySearchEngine({this.libraryPath});
+  FfiLibrarySearchEngine({
+    this.libraryPath,
+    @visibleForTesting this.failCatalogResultCallbackForTesting = false,
+    @visibleForTesting this.terminateWorkerAfterCatalogSyncForTesting = false,
+  });
 
   final String? libraryPath;
+  @visibleForTesting
+  final bool failCatalogResultCallbackForTesting;
+  @visibleForTesting
+  final bool terminateWorkerAfterCatalogSyncForTesting;
   final ReceivePort _responses = ReceivePort();
   final Map<int, Completer<Object?>> _pending = {};
+  final Map<int, String> _pendingOperations = {};
+  final Map<int, int> _pendingCatalogRevisions = {};
   Isolate? _isolate;
   SendPort? _commands;
   StreamSubscription<dynamic>? _responseSubscription;
@@ -101,6 +116,9 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine
   int? _ownerId;
   bool _responsesClosed = false;
   bool _catalogInitialized = false;
+  bool _ownerCleanupStarted = false;
+  Object? _ownerCleanupError;
+  StackTrace? _ownerCleanupStackTrace;
   int _nextRequestId = 0;
   bool _closed = false;
   Duration? _lastIndexDuration;
@@ -169,6 +187,10 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine
           'replyTo': _responses.sendPort,
           'libraryPath': libraryPath,
           'ownerId': _ownerId,
+          'failCatalogResultCallbackForTesting':
+              failCatalogResultCallbackForTesting,
+          'terminateWorkerAfterCatalogSyncForTesting':
+              terminateWorkerAfterCatalogSyncForTesting,
         },
         onError: _responses.sendPort,
         onExit: _responses.sendPort,
@@ -185,19 +207,31 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine
       }
       _commands = await readyFuture;
       await _request('initialize');
-    } catch (_) {
+    } catch (error, stackTrace) {
       _closed = true;
-      final isolate = _isolate;
-      if (isolate != null) {
-        isolate.kill(priority: Isolate.immediate);
-        await _isolateExitCompleter!.future;
-      } else if (_ownerId != null) {
-        _destroyNativeOwnerResources();
+      try {
+        final isolate = _isolate;
+        if (isolate != null) {
+          isolate.kill(priority: Isolate.immediate);
+          await _isolateExitCompleter!.future;
+        } else if (_ownerId != null) {
+          _destroyNativeOwnerResources();
+        }
+      } catch (cleanupError, cleanupStackTrace) {
+        _ownerCleanupError ??= cleanupError;
+        _ownerCleanupStackTrace ??= cleanupStackTrace;
+      } finally {
+        _isolate = null;
+        _commands = null;
+        _closeResponses();
       }
-      _isolate = null;
-      _commands = null;
-      _closeResponses();
-      rethrow;
+      if (_ownerCleanupError != null) {
+        Error.throwWithStackTrace(
+          _ownerCleanupError!,
+          _ownerCleanupStackTrace!,
+        );
+      }
+      Error.throwWithStackTrace(error, stackTrace);
     }
   }
 
@@ -271,10 +305,18 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine
     CatalogSourceId sourceId,
   ) async {
     await initializeCatalog();
-    final result = await _request('catalogResolve', <Object?>[
-      sourceId.kind.nativeValue,
-      utf8.encode(sourceId.value),
-    ]);
+    Object? result;
+    try {
+      result = await _request('catalogResolve', <Object?>[
+        sourceId.kind.nativeValue,
+        utf8.encode(sourceId.value),
+      ]);
+    } on LibrarySearchFfiException catch (error) {
+      if (error.toString().contains('source identity is ambiguous')) {
+        throw CatalogAmbiguousSourceException(sourceId);
+      }
+      rethrow;
+    }
     if (result == null) return null;
     if (result is! int || result <= 0) {
       throw const LibrarySearchFfiException(
@@ -315,24 +357,67 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine
   }
 
   @override
-  Future<CatalogSyncResult> synchronizeCatalog(
+  Future<CatalogSyncOutcome> synchronizeCatalog(
+    int revision,
     List<CatalogTrack> tracks,
   ) async {
-    await initializeCatalog();
-    final result = await _request(
-      'catalogSynchronize',
-      _encodeCatalogTracks(tracks),
-    );
-    if (result is! List || result.length != 3 || result.any((v) => v is! int)) {
+    _ensureOpen();
+    Uint8List snapshot;
+    try {
+      snapshot = _encodeCatalogTracks(tracks);
+    } catch (error) {
+      return CatalogSyncNotApplied(
+        revision: revision,
+        statusCode: -1,
+        message: 'Could not encode the catalog snapshot: $error',
+      );
+    }
+    try {
+      await initializeCatalog();
+    } catch (error) {
+      return CatalogSyncNotApplied(
+        revision: revision,
+        statusCode: -1,
+        message: 'Could not initialize the catalog: $error',
+      );
+    }
+    final result = await _request('catalogSynchronize', <Object?>[
+      revision,
+      snapshot,
+    ]);
+    if (result case CatalogSyncOutcomeUnknown()) return result;
+    if (result is! Map) {
       throw const LibrarySearchFfiException(
         'Rust returned an invalid catalog synchronization result.',
       );
     }
-    return CatalogSyncResult(
-      inserted: result[0] as int,
-      updated: result[1] as int,
-      removed: result[2] as int,
-    );
+    return switch (result['kind']) {
+      'applied'
+          when result['revision'] is int &&
+              result['inserted'] is int &&
+              result['updated'] is int &&
+              result['removed'] is int =>
+        CatalogSyncResult(
+          revision: result['revision']! as int,
+          inserted: result['inserted']! as int,
+          updated: result['updated']! as int,
+          removed: result['removed']! as int,
+        ),
+      'deliveryFailed' when result['revision'] is int =>
+        CatalogSyncResultDeliveryFailure(revision: result['revision']! as int),
+      'notApplied'
+          when result['revision'] is int &&
+              result['statusCode'] is int &&
+              result['message'] is String =>
+        CatalogSyncNotApplied(
+          revision: result['revision']! as int,
+          statusCode: result['statusCode']! as int,
+          message: result['message']! as String,
+        ),
+      _ => throw const LibrarySearchFfiException(
+        'Rust returned an invalid catalog synchronization outcome.',
+      ),
+    };
   }
 
   @override
@@ -353,6 +438,8 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine
 
     final commands = _commands;
     final initialization = _initialization;
+    Object? closeError;
+    StackTrace? closeStackTrace;
     try {
       if (commands != null) {
         await _request('close');
@@ -362,6 +449,9 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine
           onError: (Object _, StackTrace __) {},
         );
       }
+    } catch (error, stackTrace) {
+      closeError = error;
+      closeStackTrace = stackTrace;
     } finally {
       final isolate = _isolate;
       if (isolate != null) {
@@ -372,6 +462,13 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine
       _commands = null;
       _closeResponses();
       _failPending(closedError);
+    }
+    if (closeError != null) {
+      Error.throwWithStackTrace(closeError, closeStackTrace!);
+    }
+    final cleanupError = _ownerCleanupError;
+    if (cleanupError != null) {
+      Error.throwWithStackTrace(cleanupError, _ownerCleanupStackTrace!);
     }
   }
 
@@ -388,16 +485,19 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine
       _closed = true;
       _commands = null;
       _isolate = null;
-      if (_pending.isNotEmpty) {
-        _failPending(
-          const LibrarySearchFfiException(
-            'The FFI isolate exited unexpectedly.',
-          ),
-        );
-      }
       try {
         _destroyNativeOwnerResources();
+      } catch (error, stackTrace) {
+        _ownerCleanupError = error;
+        _ownerCleanupStackTrace = stackTrace;
       } finally {
+        _failPending(
+          _ownerCleanupError ??
+              const LibrarySearchFfiException(
+                'The FFI isolate exited unexpectedly.',
+              ),
+          isolateExited: true,
+        );
         final exited = _isolateExitCompleter;
         if (exited != null && !exited.isCompleted) exited.complete();
         _closeResponses();
@@ -414,12 +514,16 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine
       final ready = _readyCompleter;
       final error = LibrarySearchFfiException(message.join('\n'));
       if (ready != null && !ready.isCompleted) ready.completeError(error);
-      _failPending(error);
+      _closed = true;
+      _commands = null;
+      _failPending(error, isolateExited: true);
       return;
     }
     if (message is! List || message.length != 2) return;
     final id = message[0] as int;
     final completer = _pending.remove(id);
+    final operation = _pendingOperations.remove(id);
+    final revision = _pendingCatalogRevisions.remove(id);
     if (completer == null) return;
     final outcome = message[1];
     if (outcome is Map && outcome['ok'] == true) {
@@ -436,6 +540,15 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine
         _lastFfiCallDuration = Duration(microseconds: ffiMicros);
       }
       completer.complete(outcome['value']);
+    } else if (operation == 'catalogSynchronize') {
+      completer.complete(
+        CatalogSyncOutcomeUnknown(
+          revision: revision ?? 0,
+          message: outcome is Map
+              ? outcome['error']?.toString() ?? 'Malformed worker response.'
+              : 'Malformed response from the FFI isolate.',
+        ),
+      );
     } else {
       completer.completeError(
         LibrarySearchFfiException(
@@ -447,20 +560,36 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine
     }
   }
 
-  void _failPending(Object error) {
-    for (final completer in _pending.values) {
-      if (!completer.isCompleted) completer.completeError(error);
+  void _failPending(Object error, {bool isolateExited = false}) {
+    for (final entry in _pending.entries) {
+      final completer = entry.value;
+      if (completer.isCompleted) continue;
+      if (isolateExited &&
+          _pendingOperations[entry.key] == 'catalogSynchronize') {
+        completer.complete(
+          CatalogSyncOutcomeUnknown(
+            revision: _pendingCatalogRevisions[entry.key] ?? 0,
+            message: error.toString(),
+          ),
+        );
+      } else {
+        completer.completeError(error);
+      }
     }
     _pending.clear();
+    _pendingOperations.clear();
+    _pendingCatalogRevisions.clear();
   }
 
   void _destroyNativeOwnerResources() {
+    if (_ownerCleanupStarted) return;
     final ownerId = _ownerId;
     if (ownerId == null) return;
-    final bindings = _cleanupBindings ?? _RustSearchBindings.open(libraryPath);
-    bindings.destroyOwner(ownerId);
+    _ownerCleanupStarted = true;
     _ownerId = null;
+    final bindings = _cleanupBindings;
     _cleanupBindings = null;
+    (bindings ?? _RustSearchBindings.open(libraryPath)).destroyOwner(ownerId);
   }
 
   void _closeResponses() {
@@ -482,6 +611,13 @@ class FfiLibrarySearchEngine extends LibrarySearchEngine
     final id = _nextRequestId++;
     final completer = Completer<Object?>();
     _pending[id] = completer;
+    _pendingOperations[id] = operation;
+    if (operation == 'catalogSynchronize' &&
+        payload is List &&
+        payload.isNotEmpty &&
+        payload.first is int) {
+      _pendingCatalogRevisions[id] = payload.first as int;
+    }
     commands.send(<Object?>[id, operation, payload]);
     return completer.future;
   }
@@ -753,6 +889,11 @@ void _librarySearchWorker(Map<String, Object?> configuration) {
     configuration['libraryPath'] as String?,
   );
   final ownerId = configuration['ownerId']! as int;
+  final failCatalogResultCallbackForTesting =
+      configuration['failCatalogResultCallbackForTesting'] as bool? ?? false;
+  final terminateWorkerAfterCatalogSyncForTesting =
+      configuration['terminateWorkerAfterCatalogSyncForTesting'] as bool? ??
+      false;
   int? index;
   int? catalog;
   commands.listen((message) {
@@ -812,7 +953,16 @@ void _librarySearchWorker(Map<String, Object?> configuration) {
           value = true;
           break;
         case 'catalogSynchronize':
-          value = bindings.synchronizeCatalog(catalog!, payload! as Uint8List);
+          final request = payload! as List<Object?>;
+          value = bindings.synchronizeCatalog(
+            catalog!,
+            request[0]! as int,
+            request[1]! as Uint8List,
+            failResultCallback: failCatalogResultCallbackForTesting,
+          );
+          if (terminateWorkerAfterCatalogSyncForTesting) {
+            Isolate.exit();
+          }
           break;
         case 'update':
           final stopwatch = Stopwatch()..start();
@@ -867,10 +1017,29 @@ void _librarySearchWorker(Map<String, Object?> configuration) {
         },
       ]);
     } catch (error, stackTrace) {
-      replyTo.send(<Object?>[
-        id,
-        <String, Object?>{'ok': false, 'error': '$error\n$stackTrace'},
-      ]);
+      if (operation == 'catalogSynchronize') {
+        final revision =
+            payload is List && payload.isNotEmpty && payload.first is int
+            ? payload.first as int
+            : 0;
+        replyTo.send(<Object?>[
+          id,
+          <String, Object?>{
+            'ok': true,
+            'value': <String, Object?>{
+              'kind': 'notApplied',
+              'revision': revision,
+              'statusCode': -1,
+              'message': '$error\n$stackTrace',
+            },
+          },
+        ]);
+      } else {
+        replyTo.send(<Object?>[
+          id,
+          <String, Object?>{'ok': false, 'error': '$error\n$stackTrace'},
+        ]);
+      }
       if (operation == 'close') commands.close();
     }
   });
@@ -1022,15 +1191,9 @@ class _RustSearchBindings {
       .lookupFunction<_CatalogResolveNative, _CatalogResolveDart>(
         'airpulse_catalog_v1_resolve_source_id',
       );
-  late final int Function(
-    int,
-    int,
-    Pointer<NativeFunction<_CopyIntoBufferNative>>,
-    Pointer<NativeFunction<_CopyOutBytesNative>>,
-  )
-  _synchronizeCatalog = _library
+  late final _CatalogSynchronizeDart _synchronizeCatalog = _library
       .lookupFunction<_CatalogSynchronizeNative, _CatalogSynchronizeDart>(
-        'airpulse_catalog_v1_synchronize',
+        'airpulse_catalog_v2_synchronize',
       );
 
   factory _RustSearchBindings.open(String? libraryPath) {
@@ -1157,24 +1320,77 @@ class _RustSearchBindings {
     if (status != 0) _throwStatus('clear catalog', status);
   }
 
-  List<int> synchronizeCatalog(int catalog, Uint8List data) {
-    final output = _withInputAndOutput(
-      'synchronize catalog',
-      data,
-      (input, result) =>
-          _synchronizeCatalog(catalog, data.length, input, result),
-    );
-    if (output!.length != 24) {
-      throw const LibrarySearchFfiException(
-        'Rust returned an invalid catalog synchronization result length.',
+  Map<String, Object?> synchronizeCatalog(
+    int catalog,
+    int revision,
+    Uint8List data, {
+    bool failResultCallback = false,
+  }) {
+    final input = _CatalogInputTransfer(data);
+    final output = _CatalogOutputTransfer(failOnCopy: failResultCallback);
+    try {
+      final stopwatch = Stopwatch()..start();
+      final status = _synchronizeCatalog(
+        catalog,
+        revision,
+        data.length,
+        input.callback.nativeFunction,
+        output.callback.nativeFunction,
       );
+      stopwatch.stop();
+      lastFfiCallDuration = stopwatch.elapsed;
+      if (input.error != null) {
+        return <String, Object?>{
+          'kind': 'notApplied',
+          'revision': revision,
+          'statusCode': _callbackFailed,
+          'message': 'Could not copy catalog data into Rust: ${input.error}',
+        };
+      }
+      if (status == _catalogSyncResultDeliveryFailed ||
+          output.error != null ||
+          (status == 0 && !output.wasCalled)) {
+        return <String, Object?>{
+          'kind': 'deliveryFailed',
+          'revision': revision,
+        };
+      }
+      if (status != 0) {
+        return <String, Object?>{
+          'kind': 'notApplied',
+          'revision': revision,
+          'statusCode': status,
+          'message':
+              'Rust catalog synchronization failed: '
+              '${_statusDescription(status)}.',
+        };
+      }
+      final bytes = output.takeBytes();
+      if (bytes.length != 32) {
+        return <String, Object?>{
+          'kind': 'deliveryFailed',
+          'revision': revision,
+        };
+      }
+      final values = ByteData.sublistView(bytes);
+      final deliveredRevision = values.getUint64(0, Endian.little);
+      if (deliveredRevision != revision) {
+        return <String, Object?>{
+          'kind': 'deliveryFailed',
+          'revision': revision,
+        };
+      }
+      return <String, Object?>{
+        'kind': 'applied',
+        'revision': deliveredRevision,
+        'inserted': values.getUint64(8, Endian.little),
+        'updated': values.getUint64(16, Endian.little),
+        'removed': values.getUint64(24, Endian.little),
+      };
+    } finally {
+      input.close();
+      output.close();
     }
-    final values = ByteData.sublistView(output);
-    return [
-      values.getUint64(0, Endian.little),
-      values.getUint64(8, Endian.little),
-      values.getUint64(16, Endian.little),
-    ];
   }
 
   void _withInput(
@@ -1416,20 +1632,26 @@ class _RustSearchBindings {
   }
 
   Never _throwStatus(String operation, int status) {
-    final description = switch (status) {
-      1 => 'invalid argument',
-      2 => 'invalid UTF-8',
-      3 => 'malformed input',
-      4 => 'Rust panic was contained',
-      5 => 'Dart callback failed',
-      6 => 'duplicate source identity',
-      7 => 'track not found',
-      8 => 'source identity belongs to another track',
-      9 => 'invalid source kind or identity',
-      _ => 'unknown status $status',
-    };
-    throw LibrarySearchFfiException('Rust $operation failed: $description.');
+    throw LibrarySearchFfiException(
+      'Rust $operation failed: ${_statusDescription(status)}.',
+    );
   }
+
+  String _statusDescription(int status) => switch (status) {
+    1 => 'invalid argument',
+    2 => 'invalid UTF-8',
+    3 => 'malformed input',
+    4 => 'Rust panic was contained',
+    5 => 'Dart callback failed',
+    6 => 'duplicate source identity',
+    7 => 'track not found',
+    8 => 'source identity belongs to another track',
+    9 => 'invalid source kind or identity',
+    10 => 'source identity is ambiguous',
+    11 => 'snapshot applied but result delivery failed',
+    12 => 'snapshot revision is stale',
+    _ => 'unknown status $status',
+  };
 }
 
 class _CatalogInputTransfer {
@@ -1463,9 +1685,13 @@ class _CatalogInputTransfer {
 }
 
 class _CatalogOutputTransfer {
+  _CatalogOutputTransfer({this.failOnCopy = false});
+
+  final bool failOnCopy;
   Object? error;
   Uint8List? _bytes;
   bool _called = false;
+  bool get wasCalled => _called;
 
   late final NativeCallable<_CopyOutBytesNative> callback =
       NativeCallable<_CopyOutBytesNative>.isolateLocal((
@@ -1473,6 +1699,11 @@ class _CatalogOutputTransfer {
         int length,
       ) {
         try {
+          if (failOnCopy) {
+            throw const LibrarySearchFfiException(
+              'Injected catalog result callback failure.',
+            );
+          }
           if (_called || length < 0 || length > 256 * 1024 * 1024) {
             throw const LibrarySearchFfiException(
               'Rust returned an invalid catalog output length.',

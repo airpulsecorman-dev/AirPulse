@@ -64,16 +64,64 @@ class CatalogTrackEntry {
   final CatalogTrack track;
 }
 
-class CatalogSyncResult {
+sealed class CatalogSyncOutcome {
+  const CatalogSyncOutcome({required this.revision, required this.applied});
+
+  final int revision;
+  final bool? applied;
+}
+
+class CatalogSyncResult extends CatalogSyncOutcome {
   const CatalogSyncResult({
+    super.revision = 0,
     required this.inserted,
     required this.updated,
     required this.removed,
-  });
+  }) : super(applied: true);
 
   final int inserted;
   final int updated;
   final int removed;
+
+  bool get resultDelivered => true;
+}
+
+class CatalogSyncResultDeliveryFailure extends CatalogSyncOutcome {
+  const CatalogSyncResultDeliveryFailure({required super.revision})
+    : super(applied: true);
+
+  bool get resultDelivered => false;
+}
+
+class CatalogSyncNotApplied extends CatalogSyncOutcome {
+  const CatalogSyncNotApplied({
+    required super.revision,
+    required this.statusCode,
+    required this.message,
+  }) : super(applied: false);
+
+  final int statusCode;
+  final String message;
+}
+
+class CatalogSyncOutcomeUnknown extends CatalogSyncOutcome {
+  const CatalogSyncOutcomeUnknown({
+    required super.revision,
+    required this.message,
+  }) : super(applied: null);
+
+  final String message;
+}
+
+class CatalogAmbiguousSourceException implements Exception {
+  const CatalogAmbiguousSourceException(this.sourceId);
+
+  final CatalogSourceId sourceId;
+
+  @override
+  String toString() =>
+      'The catalog source identity is ambiguous: '
+      '${sourceId.kind.nativeValue}:${sourceId.value}';
 }
 
 abstract interface class LibraryCatalogShadowEngine {
@@ -86,5 +134,8 @@ abstract interface class LibraryCatalogShadowEngine {
   Future<List<CatalogTrackEntry>> getAllCatalogTracks();
   Future<int> getCatalogTrackCount();
   Future<void> clearCatalog();
-  Future<CatalogSyncResult> synchronizeCatalog(List<CatalogTrack> tracks);
+  Future<CatalogSyncOutcome> synchronizeCatalog(
+    int revision,
+    List<CatalogTrack> tracks,
+  );
 }

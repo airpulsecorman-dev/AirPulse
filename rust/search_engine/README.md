@@ -17,6 +17,36 @@ remains distinct. The catalog is currently a shadow mirror: Dart remains the
 source used by the UI and player, and catalog errors are reported without
 blocking library operations.
 
+The additive `airpulse_catalog_v2_synchronize` entry point accepts a nonzero,
+strictly increasing revision. Revision 0 is the initial state of each newly
+created catalog; the Dart service starts at revision 1. Validation and apply
+are serialized under the catalog lock, and invalid or stale snapshots do not
+consume a revision. Destroying and recreating the catalog resets the accepted
+revision to 0, so its caller must start that instance at 1. The compatible v1
+entry point remains available, but has no revision parameter and therefore
+cannot reject an older snapshot; new callers requiring ordering must use v2.
+
+Catalog status 10 means source resolution found a shared alias and is
+ambiguous; exact primary identities still take precedence. Status 11 means
+the snapshot was applied but its result callback failed, so counters were not
+delivered. Status 12 means a v2 revision was stale and the snapshot was not
+applied. The v2 success callback returns the accepted revision and three
+counters; Dart models the applied-but-undelivered case separately and never
+claims counter knowledge it did not receive. A worker failure while a sync is
+in flight is represented as an unknown outcome rather than retried.
+
+The worker processes FFI calls synchronously on its existing isolate. A native
+call cannot be safely interrupted from Dart. `LibrarySearchService.close`
+rejects new work immediately, allows an active catalog snapshot to settle, and
+rejects its one coalesced pending snapshot. At the FFI engine boundary, calls
+already sent to the worker are processed FIFO before its close command; calls
+after close are rejected. An unexpected isolate exit settles pending syncs as
+unknown when apply status cannot be known, and reclaims the owner's resources
+after the native call has returned. Handles are not freed while FFI may still
+use them, and owner cleanup is attempted once. Consequently, if a native call
+itself never returns, close may also wait indefinitely; a timeout would not
+constitute cancellation.
+
 The Flutter FFI wrapper keeps the native index and library handle in a dedicated
 isolate. Native calls are synchronous only inside that isolate. Android packages
 the three ABIs present in the project's Flutter APKs (`arm64-v8a`,

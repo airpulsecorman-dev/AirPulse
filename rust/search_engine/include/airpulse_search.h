@@ -34,7 +34,13 @@ enum AirpulseCatalogStatus {
   AIRPULSE_CATALOG_ALREADY_EXISTS = 6,
   AIRPULSE_CATALOG_NOT_FOUND = 7,
   AIRPULSE_CATALOG_DUPLICATE_SOURCE = 8,
-  AIRPULSE_CATALOG_INVALID_SOURCE = 9
+  AIRPULSE_CATALOG_INVALID_SOURCE = 9,
+  /* Source lookup matched a shared alias owned by multiple tracks. */
+  AIRPULSE_CATALOG_AMBIGUOUS_SOURCE = 10,
+  /* A v1/v2 snapshot was applied, but its result callback failed. */
+  AIRPULSE_CATALOG_SYNC_RESULT_DELIVERY_FAILED = 11,
+  /* A v2 snapshot revision was not strictly newer than the accepted one. */
+  AIRPULSE_CATALOG_STALE_REVISION = 12
 };
 
 AirpulseSearchIndex airpulse_search_index_create(void);
@@ -113,13 +119,32 @@ int32_t airpulse_catalog_v1_resolve_source_id(
 
 /*
  * Atomically replace the catalog snapshot. data is u32 record count followed
- * by each v1 track payload prefixed by its u32 byte length. Source IDs must be
- * unique across the snapshot. Existing IDs are preserved for matching primary
- * source identities. The output callback receives inserted, updated, and
- * removed counts as three little-endian u64 values.
+ * by each v1 track payload prefixed by its u32 byte length. Primary source
+ * identities must be unique. Aliases may be shared; an exact primary identity
+ * takes precedence over aliases, and resolving a shared alias is ambiguous.
+ * Existing IDs are preserved for matching primary source identities. The
+ * output callback receives inserted, updated, and removed counts as three
+ * little-endian u64 values. This legacy entry point has no revision ordering;
+ * callers requiring stale-snapshot rejection must use v2_synchronize.
  */
 int32_t airpulse_catalog_v1_synchronize(
     uint64_t catalog, size_t data_len,
+    AirpulseSearchCopyIntoBuffer copy_data,
+    AirpulseSearchCopyOutBytes copy_result);
+
+/*
+ * v2 has the same input snapshot format as v1 and additionally requires a
+ * nonzero, strictly increasing revision for this catalog instance. A new
+ * catalog starts at revision 0; after recreation, callers restart at revision
+ * 1. Invalid snapshots and stale/duplicate revisions do not consume a
+ * revision. The catalog lock covers revision validation and snapshot apply.
+ * On success, the callback receives revision, inserted, updated, and removed
+ * as four little-endian u64 values. Status 11 means the snapshot was applied
+ * but the result callback failed; counts were not delivered. Status 12 means
+ * the revision was stale and the snapshot was not applied.
+ */
+int32_t airpulse_catalog_v2_synchronize(
+    uint64_t catalog, uint64_t revision, size_t data_len,
     AirpulseSearchCopyIntoBuffer copy_data,
     AirpulseSearchCopyOutBytes copy_result);
 
