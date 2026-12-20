@@ -5,7 +5,8 @@ use super::errors_v3::{CatalogV3Error, RevisionKind};
 use super::identity_v3::{IdentityResolutionV3, SourceIdentity, TrackIdV3};
 use super::models_v3::{CatalogSnapshotV3, TrackCandidateV3};
 use super::snapshot_v3::{
-    build_snapshot, canonical_content_matches, resolve_identity, validate_candidates,
+    CandidateLimits, PRODUCTION_LIMITS, build_snapshot, canonical_content_matches,
+    resolve_identity, try_reserve, validate_candidates_with_limits,
 };
 
 #[derive(Debug)]
@@ -32,7 +33,7 @@ impl CatalogPublisherV3 {
             active: Mutex::new(Arc::new(CatalogSnapshotV3 {
                 sync_revision: 0,
                 catalog_revision: 0,
-                tracks: Box::default(),
+                tracks: Vec::new(),
                 primary_index: HashMap::new(),
                 alias_index: HashMap::new(),
             })),
@@ -59,6 +60,15 @@ impl CatalogPublisherV3 {
         sync_revision: u64,
         candidate: Vec<TrackCandidateV3>,
     ) -> Result<Arc<CatalogSnapshotV3>, CatalogV3Error> {
+        self.synchronize_with_limits(sync_revision, candidate, PRODUCTION_LIMITS)
+    }
+
+    fn synchronize_with_limits(
+        &self,
+        sync_revision: u64,
+        candidate: Vec<TrackCandidateV3>,
+        limits: CandidateLimits,
+    ) -> Result<Arc<CatalogSnapshotV3>, CatalogV3Error> {
         let mut writer = self
             .writer
             .lock()
@@ -72,7 +82,7 @@ impl CatalogPublisherV3 {
             return Err(CatalogV3Error::StaleSyncRevision);
         }
 
-        let candidate = validate_candidates(candidate)?;
+        let candidate = validate_candidates_with_limits(candidate, limits)?;
         let content_changed = !canonical_content_matches(&current, &candidate);
         let catalog_revision = if content_changed {
             current
@@ -84,7 +94,8 @@ impl CatalogPublisherV3 {
         };
 
         let mut next_track_id = writer.next_track_id;
-        let mut ids = Vec::with_capacity(candidate.len());
+        let mut ids = Vec::new();
+        try_reserve(&mut ids, candidate.len())?;
         for track in &candidate {
             let existing_id = current
                 .primary_index
@@ -117,6 +128,8 @@ impl CatalogPublisherV3 {
 mod tests {
     use super::*;
     use crate::catalog::{CatalogV3Error, SourceKind};
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Barrier, RwLock};
     use std::thread;
 
@@ -136,6 +149,55 @@ mod tests {
             track_number: 0,
             artwork_ref: None,
             date_added_ms: None,
+        }
+    }
+
+    fn limits(max_tracks: usize, max_aliases: usize, max_catalog_bytes: usize) -> CandidateLimits {
+        CandidateLimits {
+            max_tracks,
+            max_aliases,
+            max_catalog_bytes,
+        }
+    }
+
+    fn candidate_bytes(candidates: &[TrackCandidateV3]) -> usize {
+        candidates
+            .iter()
+            .map(|candidate| {
+                std::iter::once(candidate.primary_identity.value())
+                    .chain(candidate.aliases.iter().map(SourceIdentity::value))
+                    .chain([
+                        candidate.title.as_str(),
+                        candidate.artist.as_str(),
+                        candidate.album.as_str(),
+                        candidate.search_title.as_str(),
+                        candidate.search_artist.as_str(),
+                        candidate.search_album.as_str(),
+                        candidate.file_ref.as_str(),
+                    ])
+                    .chain(candidate.artwork_ref.as_deref())
+                    .map(str::len)
+                    .sum::<usize>()
+            })
+            .sum()
+    }
+
+    fn candidate_from_track(track: &super::super::models_v3::TrackV3) -> TrackCandidateV3 {
+        TrackCandidateV3 {
+            primary_identity: track.primary_identity.clone(),
+            aliases: track.aliases.clone(),
+            ordinal: track.ordinal,
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            search_title: track.search_title.clone(),
+            search_artist: track.search_artist.clone(),
+            search_album: track.search_album.clone(),
+            file_ref: track.file_ref.clone(),
+            duration_ms: track.duration_ms,
+            track_number: track.track_number,
+            artwork_ref: track.artwork_ref.clone(),
+            date_added_ms: track.date_added_ms,
         }
     }
 
@@ -352,6 +414,124 @@ mod tests {
     }
 
     #[test]
+    fn track_limit_accepts_exact_candidate_and_rejects_excess_without_state_changes() {
+        let catalog = CatalogPublisherV3::new();
+        let track_limit = limits(1, 1, usize::MAX);
+        let first = catalog
+            .synchronize_with_limits(1, vec![track("first", 0, "First")], track_limit)
+            .unwrap();
+        let before = catalog.snapshot().unwrap();
+
+        assert!(matches!(
+            catalog.synchronize_with_limits(
+                2,
+                vec![track("first", 0, "First"), track("extra", 1, "Extra")],
+                track_limit,
+            ),
+            Err(CatalogV3Error::TooManyTracks)
+        ));
+        assert!(Arc::ptr_eq(&before, &catalog.snapshot().unwrap()));
+        assert_eq!(before.sync_revision(), 1);
+        assert_eq!(before.catalog_revision(), 1);
+        assert_eq!(catalog.writer.lock().unwrap().next_track_id, 1);
+
+        let next = catalog
+            .synchronize_with_limits(2, vec![track("next", 0, "Next")], track_limit)
+            .unwrap();
+        assert_eq!(
+            next.tracks()[0].id().get(),
+            first.tracks()[0].id().get() + 1
+        );
+    }
+
+    #[test]
+    fn cumulative_alias_limit_rejects_one_extra_alias_transactionally() {
+        let catalog = CatalogPublisherV3::new();
+        let alias_limit = limits(3, 2, usize::MAX);
+        let mut initial = vec![track("first", 0, "First"), track("second", 1, "Second")];
+        initial[0]
+            .aliases
+            .push(SourceIdentity::new(SourceKind::FilePicker, "alias-one"));
+        initial[1]
+            .aliases
+            .push(SourceIdentity::new(SourceKind::FilePicker, "alias-two"));
+        let first = catalog
+            .synchronize_with_limits(1, initial.clone(), alias_limit)
+            .unwrap();
+        let before = catalog.snapshot().unwrap();
+
+        let mut excessive = initial.clone();
+        excessive.push(track("third", 2, "Third"));
+        excessive[2]
+            .aliases
+            .push(SourceIdentity::new(SourceKind::FilePicker, "alias-three"));
+        assert!(matches!(
+            catalog.synchronize_with_limits(2, excessive, alias_limit),
+            Err(CatalogV3Error::CatalogTooLarge)
+        ));
+        assert!(Arc::ptr_eq(&before, &catalog.snapshot().unwrap()));
+        assert_eq!(catalog.writer.lock().unwrap().next_track_id, 2);
+
+        initial.push(track("third", 2, "Third"));
+        let next = catalog
+            .synchronize_with_limits(2, initial, alias_limit)
+            .unwrap();
+        assert_eq!(
+            next.tracks()[2].id().get(),
+            first.tracks()[1].id().get() + 1
+        );
+        assert_eq!(next.sync_revision(), 2);
+    }
+
+    #[test]
+    fn catalog_byte_limit_accepts_exact_candidate_and_rejects_one_extra_byte() {
+        let catalog = CatalogPublisherV3::new();
+        let initial = vec![
+            track("aaa", 0, "First"),
+            track("bbb", 1, "Second"),
+            track("ccc", 2, "Third"),
+        ];
+        let byte_limit = candidate_bytes(&initial);
+        let byte_limits = limits(3, 3, byte_limit);
+        let first = catalog
+            .synchronize_with_limits(1, initial.clone(), byte_limits)
+            .unwrap();
+        let before = catalog.snapshot().unwrap();
+
+        let mut excessive = vec![
+            track("aaa", 0, "First"),
+            track("bbb", 1, "Second"),
+            track("ddd", 2, "Third!"),
+        ];
+        excessive[2].search_title = "third".into();
+        assert_eq!(candidate_bytes(&excessive), byte_limit + 1);
+        assert!(matches!(
+            catalog.synchronize_with_limits(2, excessive.clone(), byte_limits),
+            Err(CatalogV3Error::CatalogTooLarge)
+        ));
+        assert!(Arc::ptr_eq(&before, &catalog.snapshot().unwrap()));
+        assert_eq!(before.sync_revision(), 1);
+        assert_eq!(catalog.writer.lock().unwrap().next_track_id, 3);
+
+        excessive[2].title.pop();
+        let next = catalog
+            .synchronize_with_limits(2, excessive, byte_limits)
+            .unwrap();
+        assert_eq!(
+            candidate_bytes(&[
+                track("aaa", 0, "First"),
+                track("bbb", 1, "Second"),
+                track("ddd", 2, "Third"),
+            ]),
+            byte_limit
+        );
+        assert_eq!(
+            next.tracks()[2].id().get(),
+            first.tracks()[2].id().get() + 1
+        );
+    }
+
+    #[test]
     fn partially_assigned_ids_are_not_consumed_when_a_later_id_overflows() {
         let catalog = CatalogPublisherV3::new();
         catalog
@@ -486,5 +666,115 @@ mod tests {
         }
         assert_eq!(observed.read().unwrap().len(), 400);
         assert_eq!(catalog.snapshot().unwrap().sync_revision(), 19);
+    }
+
+    #[test]
+    fn concurrent_writers_serialize_complete_updates_without_losing_tracks() {
+        const WRITERS: usize = 3;
+        const UPDATES_PER_WRITER: usize = 4;
+
+        let catalog = Arc::new(CatalogPublisherV3::new());
+        catalog
+            .synchronize(1, vec![track("initial", 0, "Initial")])
+            .unwrap();
+        let start = Arc::new(Barrier::new(WRITERS + 1));
+        let writers_done = Arc::new(AtomicUsize::new(0));
+        let observations = Arc::new(RwLock::new(Vec::new()));
+
+        let reader_catalog = Arc::clone(&catalog);
+        let reader_start = Arc::clone(&start);
+        let reader_done = Arc::clone(&writers_done);
+        let reader_observations = Arc::clone(&observations);
+        let reader = thread::spawn(move || {
+            let retained = reader_catalog.snapshot().unwrap();
+            reader_start.wait();
+            while reader_done.load(Ordering::Acquire) != WRITERS {
+                let snapshot = reader_catalog.snapshot().unwrap();
+                assert_complete_snapshot(&snapshot);
+                reader_observations.write().unwrap().push(snapshot);
+                thread::yield_now();
+            }
+            assert_complete_snapshot(&retained);
+            retained
+        });
+
+        let writers = (0..WRITERS)
+            .map(|writer_index| {
+                let catalog = Arc::clone(&catalog);
+                let start = Arc::clone(&start);
+                let writers_done = Arc::clone(&writers_done);
+                thread::spawn(move || {
+                    start.wait();
+                    for update_index in 0..UPDATES_PER_WRITER {
+                        let identity = format!("writer-{writer_index}-{update_index}");
+                        loop {
+                            let current = catalog.snapshot().unwrap();
+                            let mut candidate = current
+                                .tracks()
+                                .iter()
+                                .map(candidate_from_track)
+                                .collect::<Vec<_>>();
+                            candidate.push(track(&identity, candidate.len() as u64, &identity));
+                            let revision = current.sync_revision() + 1;
+                            match catalog.synchronize(revision, candidate) {
+                                Ok(_) => break,
+                                Err(CatalogV3Error::StaleSyncRevision) => continue,
+                                Err(error) => panic!("unexpected synchronization error: {error:?}"),
+                            }
+                        }
+                    }
+                    writers_done.fetch_add(1, Ordering::Release);
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let retained = reader.join().unwrap();
+        let final_snapshot = catalog.snapshot().unwrap();
+        assert_complete_snapshot(&final_snapshot);
+        assert_eq!(
+            final_snapshot.track_count(),
+            1 + WRITERS * UPDATES_PER_WRITER
+        );
+        assert_eq!(
+            final_snapshot.sync_revision(),
+            1 + (WRITERS * UPDATES_PER_WRITER) as u64
+        );
+        assert_eq!(
+            final_snapshot.catalog_revision(),
+            final_snapshot.sync_revision()
+        );
+        assert_eq!(retained.sync_revision(), 1);
+        assert_eq!(retained.tracks()[0].primary_identity().value(), "initial");
+
+        let identities = final_snapshot
+            .tracks()
+            .iter()
+            .map(|track| track.primary_identity().value().to_owned())
+            .collect::<HashSet<_>>();
+        assert_eq!(identities.len(), final_snapshot.track_count());
+        for writer_index in 0..WRITERS {
+            for update_index in 0..UPDATES_PER_WRITER {
+                assert!(identities.contains(&format!("writer-{writer_index}-{update_index}")));
+            }
+        }
+        let mut ids = final_snapshot
+            .tracks()
+            .iter()
+            .map(|track| track.id().get())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), final_snapshot.track_count());
+    }
+
+    fn assert_complete_snapshot(snapshot: &CatalogSnapshotV3) {
+        assert_eq!(snapshot.track_count() as u64, snapshot.sync_revision());
+        assert_eq!(snapshot.catalog_revision(), snapshot.sync_revision());
+        for (index, track) in snapshot.tracks().iter().enumerate() {
+            assert_eq!(track.ordinal(), index as u64);
+        }
     }
 }

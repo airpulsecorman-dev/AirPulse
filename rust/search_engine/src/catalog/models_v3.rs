@@ -24,7 +24,7 @@ pub struct TrackCandidateV3 {
 pub struct TrackV3 {
     pub(super) id: TrackIdV3,
     pub(super) primary_identity: SourceIdentity,
-    pub(super) aliases: Box<[SourceIdentity]>,
+    pub(super) aliases: Vec<SourceIdentity>,
     pub(super) ordinal: u64,
     pub(super) title: String,
     pub(super) artist: String,
@@ -105,9 +105,9 @@ impl TrackV3 {
 pub struct CatalogSnapshotV3 {
     pub(super) sync_revision: u64,
     pub(super) catalog_revision: u64,
-    pub(super) tracks: Box<[TrackV3]>,
+    pub(super) tracks: Vec<TrackV3>,
     pub(super) primary_index: HashMap<SourceIdentity, usize>,
-    pub(super) alias_index: HashMap<SourceIdentity, Box<[usize]>>,
+    pub(super) alias_index: HashMap<SourceIdentity, Vec<usize>>,
 }
 
 impl CatalogSnapshotV3 {

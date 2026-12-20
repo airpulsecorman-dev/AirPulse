@@ -137,6 +137,11 @@ never reused after removal. Validation/revision/ID errors leave the active
 snapshot and allocator unchanged. Metadata rejects negative durations and
 track numbers; V3 currently applies the existing 1,000,000-track and 256 MiB
 catalog-data limits, and caps total aliases at 1,000,000.
+Validation and index construction use fallible reservations for their
+variable-sized buffers and copied identity strings; a reported reservation
+failure leaves the published snapshot, revisions, and ID allocator unchanged.
+This is not general out-of-memory recovery: caller-owned candidate allocations
+and allocations such as the final `Arc` are not fallible through stable APIs.
 
 This phase intentionally does not implement V3 ABI handles, FFI callbacks,
 query operations, or Dart integration. V3 remains a separately callable Rust

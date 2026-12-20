@@ -13,6 +13,7 @@ pub enum CatalogV3Error {
     InvalidMetadata,
     TooManyTracks,
     CatalogTooLarge,
+    AllocationFailed,
     StaleSyncRevision,
     RevisionOverflow(RevisionKind),
     TrackIdExhausted,

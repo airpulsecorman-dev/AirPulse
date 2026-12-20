@@ -7,40 +7,63 @@ use super::models_v3::{CatalogSnapshotV3, TrackCandidateV3, TrackV3};
 
 const MAX_TRACKS: usize = 1_000_000;
 const MAX_CATALOG_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ALIASES: usize = MAX_TRACKS;
 
-pub(super) fn validate_candidates(
+#[derive(Clone, Copy)]
+pub(super) struct CandidateLimits {
+    pub(super) max_tracks: usize,
+    pub(super) max_aliases: usize,
+    pub(super) max_catalog_bytes: usize,
+}
+
+pub(super) const PRODUCTION_LIMITS: CandidateLimits = CandidateLimits {
+    max_tracks: MAX_TRACKS,
+    max_aliases: MAX_ALIASES,
+    max_catalog_bytes: MAX_CATALOG_BYTES,
+};
+
+pub(super) fn validate_candidates_with_limits(
     mut candidates: Vec<TrackCandidateV3>,
+    limits: CandidateLimits,
 ) -> Result<Vec<TrackCandidateV3>, CatalogV3Error> {
-    if candidates.len() > MAX_TRACKS {
-        return Err(CatalogV3Error::TooManyTracks);
-    }
+    validate_track_count(candidates.len(), limits.max_tracks)?;
 
     let mut total_bytes = 0usize;
     let mut total_aliases = 0usize;
     let mut primary_identities = HashSet::new();
     primary_identities
         .try_reserve(candidates.len())
-        .map_err(|_| CatalogV3Error::CatalogTooLarge)?;
+        .map_err(|_| CatalogV3Error::AllocationFailed)?;
 
     for candidate in &mut candidates {
-        validate_identity(&candidate.primary_identity, &mut total_bytes)?;
-        if !primary_identities.insert(candidate.primary_identity.clone()) {
+        validate_identity(
+            &candidate.primary_identity,
+            &mut total_bytes,
+            limits.max_catalog_bytes,
+        )?;
+        if !primary_identities.insert(
+            candidate
+                .primary_identity
+                .try_clone()
+                .map_err(|_| CatalogV3Error::AllocationFailed)?,
+        ) {
             return Err(CatalogV3Error::DuplicatePrimaryIdentity);
         }
 
+        total_aliases = add_aliases(total_aliases, candidate.aliases.len(), limits.max_aliases)?;
         let mut aliases = HashSet::new();
-        total_aliases = total_aliases
-            .checked_add(candidate.aliases.len())
-            .ok_or(CatalogV3Error::CatalogTooLarge)?;
-        if total_aliases > MAX_TRACKS {
-            return Err(CatalogV3Error::CatalogTooLarge);
-        }
         aliases
             .try_reserve(candidate.aliases.len())
-            .map_err(|_| CatalogV3Error::CatalogTooLarge)?;
+            .map_err(|_| CatalogV3Error::AllocationFailed)?;
         for alias in &candidate.aliases {
-            validate_identity(alias, &mut total_bytes)?;
-            if alias == &candidate.primary_identity || !aliases.insert(alias.clone()) {
+            validate_identity(alias, &mut total_bytes, limits.max_catalog_bytes)?;
+            if alias == &candidate.primary_identity
+                || !aliases.insert(
+                    alias
+                        .try_clone()
+                        .map_err(|_| CatalogV3Error::AllocationFailed)?,
+                )
+            {
                 return Err(CatalogV3Error::DuplicateAliasIdentity);
             }
         }
@@ -58,10 +81,14 @@ pub(super) fn validate_candidates(
             candidate.search_album.as_str(),
             candidate.file_ref.as_str(),
         ] {
-            add_bytes(&mut total_bytes, value.len())?;
+            add_bytes(&mut total_bytes, value.len(), limits.max_catalog_bytes)?;
         }
         if let Some(artwork_ref) = &candidate.artwork_ref {
-            add_bytes(&mut total_bytes, artwork_ref.len())?;
+            add_bytes(
+                &mut total_bytes,
+                artwork_ref.len(),
+                limits.max_catalog_bytes,
+            )?;
         }
     }
 
@@ -75,23 +102,46 @@ pub(super) fn validate_candidates(
     Ok(candidates)
 }
 
+fn validate_track_count(count: usize, maximum: usize) -> Result<(), CatalogV3Error> {
+    if count > maximum {
+        return Err(CatalogV3Error::TooManyTracks);
+    }
+    Ok(())
+}
+
+fn add_aliases(total: usize, aliases: usize, maximum: usize) -> Result<usize, CatalogV3Error> {
+    let total = total
+        .checked_add(aliases)
+        .ok_or(CatalogV3Error::CatalogTooLarge)?;
+    if total > maximum {
+        return Err(CatalogV3Error::CatalogTooLarge);
+    }
+    Ok(total)
+}
+
 fn validate_identity(
     identity: &SourceIdentity,
     total_bytes: &mut usize,
+    max_catalog_bytes: usize,
 ) -> Result<(), CatalogV3Error> {
     if identity.is_empty() {
         return Err(CatalogV3Error::EmptySourceIdentity);
     }
-    add_bytes(total_bytes, identity.value().len())
+    add_bytes(total_bytes, identity.value().len(), max_catalog_bytes)
 }
 
-fn add_bytes(total: &mut usize, bytes: usize) -> Result<(), CatalogV3Error> {
-    *total = total
+fn add_bytes(
+    total: &mut usize,
+    bytes: usize,
+    max_catalog_bytes: usize,
+) -> Result<(), CatalogV3Error> {
+    let next = total
         .checked_add(bytes)
         .ok_or(CatalogV3Error::CatalogTooLarge)?;
-    if *total > MAX_CATALOG_BYTES {
+    if next > max_catalog_bytes {
         return Err(CatalogV3Error::CatalogTooLarge);
     }
+    *total = next;
     Ok(())
 }
 
@@ -107,7 +157,7 @@ pub(super) fn canonical_content_matches(
             .all(|(track, candidate)| {
                 track.ordinal == candidate.ordinal
                     && track.primary_identity == candidate.primary_identity
-                    && track.aliases.as_ref() == candidate.aliases.as_slice()
+                    && track.aliases.as_slice() == candidate.aliases.as_slice()
                     && track.title == candidate.title
                     && track.artist == candidate.artist
                     && track.album == candidate.album
@@ -131,7 +181,7 @@ pub(super) fn build_snapshot(
     let mut primary_index = HashMap::new();
     primary_index
         .try_reserve(candidates.len())
-        .map_err(|_| CatalogV3Error::CatalogTooLarge)?;
+        .map_err(|_| CatalogV3Error::AllocationFailed)?;
 
     let alias_count = candidates.iter().try_fold(0usize, |total, candidate| {
         total.checked_add(candidate.aliases.len())
@@ -142,21 +192,34 @@ pub(super) fn build_snapshot(
     let mut alias_index: HashMap<SourceIdentity, Vec<usize>> = HashMap::new();
     alias_index
         .try_reserve(alias_count)
-        .map_err(|_| CatalogV3Error::CatalogTooLarge)?;
+        .map_err(|_| CatalogV3Error::AllocationFailed)?;
 
     let mut tracks = Vec::new();
     tracks
         .try_reserve_exact(candidates.len())
-        .map_err(|_| CatalogV3Error::CatalogTooLarge)?;
+        .map_err(|_| CatalogV3Error::AllocationFailed)?;
     for (index, (candidate, id)) in candidates.into_iter().zip(ids).enumerate() {
-        primary_index.insert(candidate.primary_identity.clone(), index);
+        primary_index.insert(
+            candidate
+                .primary_identity
+                .try_clone()
+                .map_err(|_| CatalogV3Error::AllocationFailed)?,
+            index,
+        );
         for alias in &candidate.aliases {
-            alias_index.entry(alias.clone()).or_default().push(index);
+            let key = alias
+                .try_clone()
+                .map_err(|_| CatalogV3Error::AllocationFailed)?;
+            let indices = alias_index.entry(key).or_default();
+            indices
+                .try_reserve(1)
+                .map_err(|_| CatalogV3Error::AllocationFailed)?;
+            indices.push(index);
         }
         tracks.push(TrackV3 {
             id,
             primary_identity: candidate.primary_identity,
-            aliases: candidate.aliases.into_boxed_slice(),
+            aliases: candidate.aliases,
             ordinal: candidate.ordinal,
             title: candidate.title,
             artist: candidate.artist,
@@ -172,17 +235,19 @@ pub(super) fn build_snapshot(
         });
     }
 
-    let alias_index = alias_index
-        .into_iter()
-        .map(|(identity, indices)| (identity, indices.into_boxed_slice()))
-        .collect();
     Ok(Arc::new(CatalogSnapshotV3 {
         sync_revision,
         catalog_revision,
-        tracks: tracks.into_boxed_slice(),
+        tracks,
         primary_index,
         alias_index,
     }))
+}
+
+pub(super) fn try_reserve<T>(values: &mut Vec<T>, additional: usize) -> Result<(), CatalogV3Error> {
+    values
+        .try_reserve(additional)
+        .map_err(|_| CatalogV3Error::AllocationFailed)
 }
 
 pub(super) fn resolve_identity(
@@ -203,5 +268,43 @@ pub(super) fn resolve_identity(
                 .map(|index| snapshot.tracks[*index].id)
                 .collect(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_limits_accept_exact_boundaries_and_reject_one_over() {
+        assert!(validate_track_count(MAX_TRACKS, MAX_TRACKS).is_ok());
+        assert_eq!(
+            validate_track_count(MAX_TRACKS + 1, MAX_TRACKS),
+            Err(CatalogV3Error::TooManyTracks)
+        );
+
+        assert_eq!(add_aliases(0, MAX_ALIASES, MAX_ALIASES), Ok(MAX_ALIASES));
+        assert_eq!(
+            add_aliases(MAX_ALIASES, 1, MAX_ALIASES),
+            Err(CatalogV3Error::CatalogTooLarge)
+        );
+
+        let mut bytes = MAX_CATALOG_BYTES - 1;
+        assert!(add_bytes(&mut bytes, 1, MAX_CATALOG_BYTES).is_ok());
+        assert_eq!(bytes, MAX_CATALOG_BYTES);
+        assert_eq!(
+            add_bytes(&mut bytes, 1, MAX_CATALOG_BYTES),
+            Err(CatalogV3Error::CatalogTooLarge)
+        );
+    }
+
+    #[test]
+    fn reservation_capacity_overflow_is_reported_without_allocating() {
+        let mut values = Vec::<u8>::new();
+        assert_eq!(
+            try_reserve(&mut values, usize::MAX),
+            Err(CatalogV3Error::AllocationFailed)
+        );
+        assert!(values.is_empty());
     }
 }

@@ -19,6 +19,13 @@ impl SourceIdentity {
     pub(crate) fn is_empty(&self) -> bool {
         self.0.value.is_empty()
     }
+
+    pub(crate) fn try_clone(&self) -> Result<Self, std::collections::TryReserveError> {
+        let mut value = String::new();
+        value.try_reserve_exact(self.0.value.len())?;
+        value.push_str(&self.0.value);
+        Ok(Self(SourceId::new(self.0.kind, value)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
