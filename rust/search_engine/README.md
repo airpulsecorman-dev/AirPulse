@@ -22,9 +22,12 @@ strictly increasing revision. Revision 0 is the initial state of each newly
 created catalog; the Dart service starts at revision 1. Validation and apply
 are serialized under the catalog lock, and invalid or stale snapshots do not
 consume a revision. Destroying and recreating the catalog resets the accepted
-revision to 0, so its caller must start that instance at 1. The compatible v1
-entry point remains available, but has no revision parameter and therefore
-cannot reject an older snapshot; new callers requiring ordering must use v2.
+revision to 0, so its caller must start that instance at 1. The v1
+synchronization entry point is deprecated and retained for binary
+compatibility. It has no revision parameter and therefore cannot guarantee
+revision ordering or reject an older snapshot. New consumers must use
+`airpulse_catalog_v2_synchronize`; Dart binds to v2 exclusively. External v1
+callers cannot be safely blocked without breaking the existing ABI.
 
 Catalog status 10 means source resolution found a shared alias and is
 ambiguous; exact primary identities still take precedence. Status 11 means

@@ -1710,6 +1710,59 @@ mod tests {
     }
 
     #[test]
+    fn owner_destroy_waits_for_an_active_catalog_synchronization() {
+        let owner = airpulse_search_owner_create();
+        let owner_state = get_owner(owner);
+        let catalog = airpulse_catalog_v1_create_for_owner(owner);
+        let snapshot = encode_catalog_snapshot(&[encode_catalog_track(
+            3,
+            "active-sync",
+            "active synchronization",
+            "/active-sync.mp3",
+        )]);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let synchronize_thread = {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            thread::spawn(move || {
+                set_input(snapshot.clone());
+                set_callback_block(entered, release);
+                airpulse_catalog_v2_synchronize(
+                    catalog,
+                    1,
+                    snapshot.len(),
+                    Some(copy_test_input),
+                    Some(copy_test_output),
+                )
+            })
+        };
+        entered.wait();
+
+        let (finished, completion) = mpsc::channel();
+        let destroy_thread = thread::spawn(move || {
+            let status = airpulse_search_owner_destroy(owner);
+            finished.send(status).unwrap();
+        });
+        wait_until_owner_stops_accepting(&owner_state);
+        assert!(matches!(
+            completion.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        release.wait();
+        assert_eq!(synchronize_thread.join().unwrap(), OK);
+        assert_eq!(completion.recv().unwrap(), OK);
+        destroy_thread.join().unwrap();
+        assert_eq!(airpulse_search_owner_destroy(owner), INVALID_ARGUMENT);
+        assert_eq!(airpulse_catalog_v1_destroy(catalog), INVALID_ARGUMENT);
+        assert_eq!(
+            airpulse_catalog_v1_get_track_count(catalog, Some(copy_test_output)),
+            INVALID_ARGUMENT
+        );
+    }
+
+    #[test]
     fn reentrant_owner_destroy_from_callback_is_rejected() {
         let owner = airpulse_search_owner_create();
         let index = create_populated_index(owner);
@@ -1940,10 +1993,9 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_revisioned_snapshots_leave_the_highest_revision_applied() {
+    fn lower_concurrent_revision_cannot_replace_an_applied_higher_revision() {
         let owner = airpulse_search_owner_create();
         let catalog = airpulse_catalog_v1_create_for_owner(owner);
-        let start = Arc::new(Barrier::new(3));
         let lower_snapshot = encode_catalog_snapshot(&[encode_catalog_track(
             3,
             "lower",
@@ -1956,10 +2008,13 @@ mod tests {
             "higher revision",
             "/same/path.mp3",
         )]);
-        let lower_start = Arc::clone(&start);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let lower_entered = Arc::clone(&entered);
+        let lower_release = Arc::clone(&release);
         let lower = thread::spawn(move || {
             set_input(lower_snapshot.clone());
-            lower_start.wait();
+            set_callback_block(lower_entered, lower_release);
             airpulse_catalog_v2_synchronize(
                 catalog,
                 1,
@@ -1968,21 +2023,10 @@ mod tests {
                 Some(copy_test_output),
             )
         });
-        let higher_start = Arc::clone(&start);
-        let higher = thread::spawn(move || {
-            set_input(higher_snapshot.clone());
-            higher_start.wait();
-            airpulse_catalog_v2_synchronize(
-                catalog,
-                2,
-                higher_snapshot.len(),
-                Some(copy_test_input),
-                Some(copy_test_output),
-            )
-        });
-        start.wait();
-        assert!(matches!(lower.join().unwrap(), OK | CATALOG_STALE_REVISION));
-        assert_eq!(higher.join().unwrap(), OK);
+        entered.wait();
+        assert_eq!(synchronize_v2(catalog, 2, higher_snapshot), OK);
+        release.wait();
+        assert_eq!(lower.join().unwrap(), CATALOG_STALE_REVISION);
 
         TEST_OUTPUT.with(|output| output.borrow_mut().clear());
         assert_eq!(

@@ -124,8 +124,10 @@ int32_t airpulse_catalog_v1_resolve_source_id(
  * takes precedence over aliases, and resolving a shared alias is ambiguous.
  * Existing IDs are preserved for matching primary source identities. The
  * output callback receives inserted, updated, and removed counts as three
- * little-endian u64 values. This legacy entry point has no revision ordering;
- * callers requiring stale-snapshot rejection must use v2_synchronize.
+ * little-endian u64 values. Deprecated legacy ABI retained for binary
+ * compatibility: it has no revision ordering and cannot reject stale
+ * snapshots. New consumers must use airpulse_catalog_v2_synchronize. Dart
+ * uses v2 exclusively.
  */
 int32_t airpulse_catalog_v1_synchronize(
     uint64_t catalog, size_t data_len,
