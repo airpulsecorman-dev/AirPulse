@@ -107,3 +107,37 @@ with later attachment/update calls at 8 us, 5 us, and 5 us; these are O(1)
 references, not index construction. Median Rust search was 62 us, 288 us, and
 582 us inside the C ABI, with 4 us, 10 us, and 13 us of worker conversion and
 63 us, 76 us, and 85 us estimated for isolate messaging/transfer.
+
+## Catalog V3 model (internal Rust only)
+
+The additive `catalog` module contains an immutable V3 snapshot model and a
+`CatalogPublisherV3`; it is not connected to the legacy catalog, the C ABI,
+Dart/Flutter, or production search queries. The active value is an
+`Arc<CatalogSnapshotV3>`. Readers clone the `Arc` under a short mutex and may
+continue reading that old snapshot after a later publication. Writers are
+serialized independently and publish only after candidate validation,
+canonical comparison, revision checks, ID assignment, and index construction
+all succeed.
+
+V3 `SourceIdentity` equality and hashing use the existing source kind and
+exact UTF-8 string value, without trimming, case folding, or Unicode
+normalization. Empty identities are rejected, consistently with legacy
+catalog validation. Tracks are stored in consecutive ordinal order beginning
+at zero; primary identities must be unique, aliases must be unique within a
+track, and aliases may be shared across tracks. Resolution gives an exact
+primary match precedence over aliases and reports shared aliases as ambiguous.
+The primary and alias indexes are built only from the validated candidate.
+
+Each successful synchronization requires a strictly greater caller-supplied
+`sync_revision`. `catalog_revision` starts at zero and increases once only
+when canonical track content changes; alias order and internal TrackIds do not
+affect canonical equality. TrackIds are allocated monotonically for new
+primary identities, retained when that exact primary identity survives, and
+never reused after removal. Validation/revision/ID errors leave the active
+snapshot and allocator unchanged. Metadata rejects negative durations and
+track numbers; V3 currently applies the existing 1,000,000-track and 256 MiB
+catalog-data limits.
+
+This phase intentionally does not implement V3 ABI handles, FFI callbacks,
+query operations, or Dart integration. V3 remains a separately callable Rust
+model and does not change the legacy V1/V2 behavior.
